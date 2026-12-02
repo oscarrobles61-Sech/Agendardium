@@ -85,36 +85,52 @@ const revStmt = (col: string, id: string, expected: number | null): Stmt => ({
   text: 'SELECT bump_doc_rev($1, $2, $3::bigint)::text AS rev', params: [col, id, expected]
 });
 
-export async function getRev(col: string, id: string): Promise<number> {
-  if (!REV_COLS.has(col)) return 0;
-  const rows = await sql().query('SELECT rev::text AS rev FROM doc_revs WHERE col = $1 AND id = $2', [col, id]);
-  return rows.length ? Number(rows[0].rev) : 0;
-}
-
 const revOf = (results: unknown[] | undefined, used: boolean) =>
   used && results ? Number((results[0] as { rev: string }[])[0]?.rev || 0) : 0;
 
 /* ---------------- escritura ---------------- */
 
-// `expectedRev`: revisión que leyó quien guarda (solo colecciones con revisión). Si no coincide, lanza Conflict.
-// Devuelve la revisión nueva (0 si la colección no lleva revisión).
-export async function setDoc(col: string, id: string, data: Obj, expectedRev: number | null = null): Promise<number> {
+// Sentencias para guardar un documento. Con revisión, la primera es la que la controla (y corta todo si no coincide).
+function writeStmts(col: string, id: string, data: Obj, expectedRev: number | null): Stmt[] {
   const m = MAPPINGS[col];
   const key = m?.keyOf(id);
-  const useRev = REV_COLS.has(col);
-  const stmts: Stmt[] = useRev ? [revStmt(col, id, expectedRev)] : [];
+  const stmts: Stmt[] = REV_COLS.has(col) ? [revStmt(col, id, expectedRev)] : [];
   if (!m || !key) {
     stmts.push(
       { text: `INSERT INTO docs (col, id, data, updated_at) VALUES ($1, $2, $3::jsonb, now())
                ON CONFLICT (col, id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`, params: [col, id, JSON.stringify(data)] },
       bump(col)
     );
-    return revOf(await run(stmts), useRev);
+    return stmts;
   }
   stmts.push(...deleteMain(col, key), { text: 'DELETE FROM docs WHERE col = $1 AND id = $2', params: [col, id] });
   for (const [table, rows] of m.toRows(id, data)) { const s = insert(table, rows); if (s) stmts.push(s); }
   stmts.push(bump(col));
-  return revOf(await run(stmts), useRev);
+  return stmts;
+}
+
+// `expectedRev`: revisión que leyó quien guarda (solo colecciones con revisión). Si no coincide, lanza Conflict.
+// Devuelve la revisión nueva (0 si la colección no lleva revisión).
+export async function setDoc(col: string, id: string, data: Obj, expectedRev: number | null = null): Promise<number> {
+  return revOf(await run(writeStmts(col, id, data, expectedRev)), REV_COLS.has(col));
+}
+
+export type Write = { col: string; id: string; data: Obj; ifRev: number | null };
+
+// Varios documentos en una sola transacción (p. ej. todas las semanas de un tratamiento y la ficha del paciente):
+// se guardan todos o ninguno. Si alguna revisión no coincide, lanza Conflict y no queda nada a medias.
+// Devuelve la revisión nueva de cada uno, en el mismo orden.
+export async function setDocs(writes: Write[]): Promise<number[]> {
+  // Siempre en el mismo orden (colección e id): dos guardados simultáneos toman los candados igual y no se trancan.
+  const order = writes.map((w, i) => i).sort((a, b) => cmp(writes[a].col, writes[b].col) || cmp(writes[a].id, writes[b].id));
+  const stmts: Stmt[] = [], at: (number | null)[] = new Array(writes.length).fill(null);
+  for (const i of order) {
+    const w = writes[i];
+    if (REV_COLS.has(w.col)) at[i] = stmts.length;
+    stmts.push(...writeStmts(w.col, w.id, w.data, w.ifRev));
+  }
+  const results = await run(stmts);
+  return at.map(i => (i == null ? 0 : Number((results[i] as { rev: string }[])[0]?.rev || 0)));
 }
 
 export async function deleteDoc(col: string, id: string) {
@@ -132,9 +148,11 @@ export async function deleteDoc(col: string, id: string) {
 
 // Lee los documentos de una colección. `ids` limita a esos documentos; `agendaFilter` filtra por columna
 // (solo agenda, para no traer todas las semanas).
-async function load(col: string, ids: string[] | null, agendaFilter: { week?: string; proId?: string } = {}): Promise<Doc[]> {
+async function load(col: string, ids: string[] | null, agendaFilter: { week?: string; proId?: string } = {}, revs?: Map<string, number>): Promise<Doc[]> {
   const q = sql();
   const queries: { table: string; text: string; params: unknown[] }[] = [];
+  // Revisiones en la misma transacción (y la misma foto) que los datos: lo leído y su revisión siempre coinciden.
+  if (revs && ids && REV_COLS.has(col)) queries.push({ table: 'doc_revs', text: 'SELECT id, rev::text AS rev FROM doc_revs WHERE col = $1 AND id = ANY($2::text[])', params: [col, ids] });
   if (isRelational(col)) {
     for (const [table, idExpr] of Object.entries(DOC_ID[col])) {
       const params: unknown[] = [];
@@ -152,7 +170,8 @@ async function load(col: string, ids: string[] | null, agendaFilter: { week?: st
   });
   const results = await q.transaction(queries.map(x => q.query(x.text, x.params)), { readOnly: true, isolationLevel: 'RepeatableRead' });
   const byTable = new Map<string, Row[]>();
-  queries.forEach((x, i) => byTable.set(x.table, (results[i] as Row[]).map(r => (x.table === 'docs' ? r : (r.r as Row)))));
+  queries.forEach((x, i) => byTable.set(x.table, (results[i] as Row[]).map(r => (x.table === 'docs' || x.table === 'doc_revs' ? r : (r.r as Row)))));
+  if (revs) for (const r of byTable.get('doc_revs') || []) revs.set(r.id as string, Number(r.rev));
 
   const out: Doc[] = [];
   if (isRelational(col)) {
@@ -170,6 +189,14 @@ export const getDocsRaw = (col: string) => load(col, null);
 export async function getDoc(col: string, id: string): Promise<Obj | null> {
   const docs = await load(col, [id]);
   return docs.length ? docs[0].data : null;
+}
+
+// Varios documentos por id, cada uno con su revisión, en un solo viaje a la base. Los que no existen vuelven con data null.
+export async function getDocsWithRev(col: string, ids: string[]): Promise<{ id: string; data: Obj | null; rev: number }[]> {
+  const revs = new Map<string, number>();
+  const docs = await load(col, ids, {}, revs);
+  const byId = new Map(docs.map(d => [d.id, d.data]));
+  return ids.map(id => ({ id, data: byId.get(id) ?? null, rev: revs.get(id) ?? 0 }));
 }
 
 const cmp = (a: unknown, b: unknown) =>

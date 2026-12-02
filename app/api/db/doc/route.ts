@@ -2,7 +2,7 @@ import type { NextRequest } from 'next/server';
 import { checkDelete, checkWrite, readFilter } from '@/lib/access';
 import { BadRequest, checkCol, checkId } from '@/lib/db';
 import { authed } from '@/lib/route';
-import { deleteDoc, getDoc, getRev, REV_COLS, setDoc } from '@/lib/store';
+import { deleteDoc, getDocsWithRev, REV_COLS, setDoc } from '@/lib/store';
 
 export const dynamic = 'force-dynamic';
 
@@ -13,10 +13,8 @@ const params = (req: NextRequest) => {
 
 export const GET = authed(async (req, me) => {
   const { col, id } = params(req);
-  // La revisión se lee antes que los datos: si alguien guarda en el medio, lo peor que pasa es un aviso de
-  // conflicto de más, nunca pisar un cambio ajeno.
-  const rev = await getRev(col, id);
-  const data = await getDoc(col, id);
+  // Datos y revisión salen de la misma transacción (un solo viaje a la base): siempre coinciden entre sí.
+  const [{ data, rev }] = await getDocsWithRev(col, [id]);
   if (!data) return { data: null, rev };
   const [doc] = await readFilter(me, col, [{ id, data }]);
   return { data: doc ? doc.data : null, rev };

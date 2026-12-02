@@ -64,7 +64,7 @@
 
   /* ---------- suscripciones (sondeo por versión de colección) ---------- */
   const subs = new Set();
-  let versions = {}, timer = null, busy = false, again = false;
+  let versions = {}, timer = null, busy = false, again = false, againForce = false;
 
   async function run(sub) {
     try {
@@ -77,7 +77,8 @@
   }
 
   async function tick(force) {
-    if (busy) { again = again || !!force; return; }
+    // Si ya hay una consulta en curso, se repite al terminar (puede haber empezado antes de la escritura propia).
+    if (busy) { again = true; againForce = againForce || !!force; return; }
     busy = true;
     try {
       let v = versions;
@@ -94,7 +95,7 @@
       await Promise.all([...subs].filter(s => force || changed.has(s.col)).map(run));
     } finally {
       busy = false;
-      if (again) { again = false; tick(true); }
+      if (again) { const f = againForce; again = againForce = false; tick(f); }
     }
   }
 
@@ -131,8 +132,10 @@
     };
   }
 
-  // Tras una escritura propia refrescamos enseguida, sin esperar al próximo sondeo.
-  const afterWrite = () => { tick(true); };
+  // Tras una escritura propia refrescamos enseguida, sin esperar al próximo sondeo. Solo se vuelven a traer las
+  // colecciones que cambiaron (la escritura sube su versión), no todas: traer la lista entera de pacientes, usuarios
+  // y noticias después de cada turno guardado era lo que más demoraba.
+  const afterWrite = () => { tick(false); };
 
   /* ---------- documentos ---------- */
   function doc(path) {
@@ -167,12 +170,29 @@
     };
   }
 
+  /* ---------- varios documentos en un pedido ---------- */
+  // Lee varios documentos de una colección juntos, cada uno con su revisión: [{ id, exists, data(), rev }].
+  async function getMany(col, ids) {
+    const out = [];
+    for (let i = 0; i < ids.length; i += 60) {
+      const r = await call('POST', '/api/db/docs', { col, ids: ids.slice(i, i + 60) });
+      r.docs.forEach(d => { const s = snapDoc(d.id, d.data); s.rev = d.rev || 0; out.push(s); });
+    }
+    return out;
+  }
+  // Guarda varios documentos en una sola transacción (todos o ninguno). writes: [{ col, id, data, ifRev? }].
+  // Devuelve la revisión nueva de cada uno; si alguno cambió en el medio, falla entero con 409.
+  async function batch(writes) {
+    try { const r = await call('POST', '/api/db/batch', { writes }); afterWrite(); return r.revs || []; }
+    catch (e) { if (e.status === 409) afterWrite(); throw e; }
+  }
+
   window.NeonDB = {
     // Devuelve null si el servidor no tiene base de datos configurada: la agenda pasa a modo local.
     async connect() {
       const h = await call('GET', '/api/health');
       if (!h || !h.db) return null;
-      return { doc, collection: col => query(col, {}) };
+      return { doc, collection: col => query(col, {}), getMany, batch };
     },
     // Ingreso con DNI + PIN: el servidor guarda la sesión en una cookie y controla los permisos.
     auth: {
