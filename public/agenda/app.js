@@ -1438,7 +1438,7 @@ function openSlot(date, h, d, m, eid) {
     const act = b.dataset.act, id = b.dataset.id;
     const ent = slotData().find(p => p.id === id);
     if (act === 'ficha') { const pid = ent && ent.pid; closeModal(); if (pid) patientModal(pid); return; }
-    if (act === 'dias') { const pid = ent && ent.pid, tid = ent && ent.tid; closeModal(); if (pid) { patientModal(pid); setTimeout(() => { const el = document.querySelector(`input[name="pd_${tid}"]`); if (el) { el.closest('.plan').scrollIntoView({ block: 'center', behavior: 'smooth' }); el.focus(); } }, 80); } return; }
+    if (act === 'dias') { const pid = ent && ent.pid, tid = ent && ent.tid; closeModal(); if (pid) { patientModal(pid, tid); setTimeout(() => { const el = document.querySelector(`input[name="pd_${tid}"]`); if (el) { el.closest('.plan').scrollIntoView({ block: 'center', behavior: 'smooth' }); el.focus(); } }, 80); } return; }
     if (act === 'mkficha' && ent && ent.pid) {
       // Se recrea con el mismo id, así quedan enlazados todos sus turnos.
       try { await Store.setPatient(ent.pid, { name: pname(ent), phone: ent.phone || '', plans: {}, pros: [M.proId], created: Date.now(), updated: Date.now() }); const pid = ent.pid; closeModal(); toast('Ficha creada'); setTimeout(() => patientModal(pid), 400); }
@@ -2232,16 +2232,18 @@ function renderPatientList() {
     + (done.length ? `<div class="grp">${S.pview === 'month' ? 'Terminan este mes o ya finalizaron' : 'Finalizados o sin tratamiento activo'} · ${done.length}</div>${done.slice(0, 120).map(rowHTML).join('')}` : '');
 }
 
-function patientModal(pid) {
+// only: si viene, la ficha muestra solo ese tratamiento (botón "Cambiar días" del turno).
+function patientModal(pid, only) {
   // Si la ficha todavía no está en memoria (por ejemplo, un paciente que ya terminó), se busca en la base.
   if (pid && !S.patients[pid]) {
-    Store.getPatient(pid).then(pt => { if (pt) { S.patients[pid] = pt; patientModal(pid); } else toast('No se encontró la ficha del paciente.'); }).catch(() => toast('No se pudo abrir la ficha.'));
+    Store.getPatient(pid).then(pt => { if (pt) { S.patients[pid] = pt; patientModal(pid, only); } else toast('No se encontró la ficha del paciente.'); }).catch(() => toast('No se pudo abrir la ficha.'));
     return;
   }
   const isNew = !pid; const p = isNew ? { name: '', plans: {}, pros: [] } : S.patients[pid];
   if (!p) return;
   M = null;
-  const plans = planAll(p);
+  // Tratamientos: desde un turno, solo el de ese turno. En la ficha se ocultan los finalizados que quedaron sin ninguna sesión.
+  const plans = planAll(p).filter(([tid, pl]) => only ? tid === only : !(pl.status !== 'activo' && !(pl.placed || 0)));
   let prosState = (p.pros || []).slice(); if (isNew && !isSec() && !prosState.includes(S.me)) prosState.push(S.me);
   const prosBoxHTML = () => {
     const others = Object.entries(S.users).filter(([id, u]) => isPro(u) && !prosState.includes(id)).sort(byName);
@@ -2260,8 +2262,7 @@ function patientModal(pid) {
       <div class="row2">
         <label class="fld"><span>Obra social</span><input type="text" name="insurance" maxlength="60" value="${esc(p.insurance || '')}"></label>
         <label class="fld"><span>N° de afiliado</span><input type="text" name="affiliate" maxlength="30" value="${esc(p.affiliate || '')}"></label></div>
-      <div id="prosBox" class="fld">${prosBoxHTML()}</div>
-      <label class="fld"><span>Categoría de pago</span><select name="payCat" style="max-width:220px"><option value="0">Sin categoría</option>${[1, 2, 3, 4].map(c => `<option value="${c}"${(p.payCat || 0) === c ? ' selected' : ''}>Categoría ${c}</option>`).join('')}</select></label>
+      ${isSec() ? `<div id="prosBox" class="fld">${prosBoxHTML()}</div>` : ''}
       <label class="fld"><span>Notas</span><textarea name="notes" rows="2" maxlength="300">${esc(p.notes || '')}</textarea></label>
       ${plans.length ? '<div class="lbl" style="margin:6px 0 8px">Tratamientos</div>' : ''}
       ${plans.map(([tid, pl]) => `<div class="plan">
@@ -2319,7 +2320,7 @@ function patientModal(pid) {
       const cur = (pid && await Store.getPatient(pid)) || { plans: {}, pros: [], created: Date.now() };
       cur.plans = cur.plans || {}; cur.pros = cur.pros || [];
       cur.pros = isSec() ? prosState.slice() : [...new Set([...cur.pros, ...prosState])];
-      Object.assign(cur, { name, dni: f.dni.value.trim(), phone: f.phone.value.trim(), insurance: f.insurance.value.trim(), affiliate: f.affiliate.value.trim(), notes: f.notes.value.trim(), payCat: +f.payCat.value || 0, updated: Date.now() });
+      Object.assign(cur, { name, dni: f.dni.value.trim(), phone: f.phone.value.trim(), insurance: f.insurance.value.trim(), affiliate: f.affiliate.value.trim(), notes: f.notes.value.trim(), updated: Date.now() });
       const changes = [], counts = [];
       Object.entries(cur.plans).forEach(([tid, pl]) => {
         if (!f['dx_' + tid]) return;
