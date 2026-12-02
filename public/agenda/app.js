@@ -558,6 +558,23 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') { if ($('#di
 $('#modal').addEventListener('click', e => {
   if (e.target.matches('[data-scrim]') || e.target.closest('[data-close]')) closeModal();
 });
+// Diálogo con varias opciones: devuelve el valor de la opción elegida (null si se cierra).
+function choiceBox(msg, title, opts) {
+  return new Promise(res => {
+    $('#dialog').innerHTML = `<div class="scrim" style="z-index:80"><div class="sheet" role="alertdialog" aria-modal="true">
+      <h2>${esc(title)}</h2><p class="sub" style="white-space:pre-line">${esc(msg)}</p>
+      <div class="actions">${opts.map((o, i) => `<button class="btn${o.ghost ? ' ghost' : ''}" data-c="${i}">${esc(o.label)}</button>`).join('')}</div></div></div>`;
+    $('#dialog').onclick = e => {
+      const b = e.target.closest('[data-c]');
+      if (b) { $('#dialog').innerHTML = ''; res(opts[+b.dataset.c].v); }
+      else if (e.target.matches('.scrim')) { $('#dialog').innerHTML = ''; res(null); }
+    };
+  });
+}
+const datesList = ds => { const u = [...new Set(ds)]; return u.slice(0, 6).map(labelDate).join(', ') + (u.length > 6 ? ` y ${u.length - 6} más` : ''); };
+const fullOpts = (yes, skip, no) => [{ v: 'sob', label: yes }, { v: 'skip', label: skip, ghost: true }, { v: null, label: no, ghost: true }];
+const FULL_Q = '¿Las agendo como sobreturno (quedan dos pacientes en el mismo turno) o las salteo y sigo en el próximo día pactado?';
+
 function confirmBox(msg, okLabel, noLabel, title, primary) {
   return new Promise(res => {
     $('#dialog').innerHTML = `<div class="scrim" style="z-index:80"><div class="sheet" role="alertdialog" aria-modal="true">
@@ -1304,6 +1321,7 @@ function entryHTML(p, can) {
     if (left > 0 && liveSt(p)) acts.unshift(['rest', `Agendar ${left === 1 ? 'la sesión restante' : 'las ' + left + ' restantes'}`]);
     if (isFinalSes(p) && !hasContinuation(pt, p.tid)) acts.unshift(['cont', 'Agendar continuación']);
   }
+  if (can && pt && pl && pl.status === 'activo' && p.tid && !pl.until) acts.push(['dias', 'Cambiar días']);
   if (pt) acts.push(['ficha', 'Ficha']);
   else if (can && p.pid) acts.push(['mkficha', 'Crear ficha']); // turno de un paciente cuya ficha se borró
   return `<li class="${st === 'falto' || st === 'rec-done' ? 'dim' : ''}"><div class="pinfo"><b>${esc(pname(p))}</b>${tags.map(t => `<span class="tag ${t[1]}">${esc(t[0])}</span>`).join('')}
@@ -1323,7 +1341,7 @@ function slotListHTML() {
     return `<div class="cap"><strong>${reg ? 'Turno ocupado' : 'Turno libre'}<br><small style="font-weight:400;color:var(--muted)">Sobreturnos: ${sob} de ${S.cfg.sobre}</small></strong></div>`;
   }
   return `<div class="cap ${occ.length >= cap ? 'full' : ''}">${pipsHTML(occ.length, cap, true)}
-      <strong>${occ.length >= cap ? 'Turno completo' : `${cap - occ.length} ${cap - occ.length === 1 ? 'lugar libre' : 'lugares libres'}`}<br><small style="font-weight:400;color:var(--muted)">${occ.length} de ${cap} ocupados</small></strong></div>`;
+      <strong>${occ.length >= cap ? 'Turno completo' : `${cap - occ.length} ${cap - occ.length === 1 ? 'lugar libre' : 'lugares libres'}`}<br><small style="font-weight:400;color:var(--muted)">${Math.min(occ.length, cap)} de ${cap} ocupados${occ.some(p => p.sob) ? ` · ${occ.filter(p => p.sob).length} en sobreturno` : ''}</small></strong></div>`;
 }
 function histListHTML() {
   const p = slotData().find(x => x.id === M.eid); if (!p) return '';
@@ -1394,6 +1412,7 @@ function openSlot(date, h, d, m, eid) {
       <div class="fld"><span>Días de la semana <small id="dhint"></small></span>
         <div class="chips" id="dchips"></div>
         <small id="prev"></small></div>
+      <label class="chk-line" id="ingrow" hidden><input type="checkbox" id="ingchk" checked><span id="inglbl"></span></label>
       <div class="banner" id="absw" role="status" hidden><p id="abstx" style="margin:0 0 8px"></p>
         <button type="button" class="btn ghost small" data-absall hidden>Pasar a todos los días</button>
         <label class="chk-line"><input type="checkbox" name="pact"><span>La pausa ya fue acordada con el paciente</span></label></div>
@@ -1419,6 +1438,7 @@ function openSlot(date, h, d, m, eid) {
     const act = b.dataset.act, id = b.dataset.id;
     const ent = slotData().find(p => p.id === id);
     if (act === 'ficha') { const pid = ent && ent.pid; closeModal(); if (pid) patientModal(pid); return; }
+    if (act === 'dias') { const pid = ent && ent.pid, tid = ent && ent.tid; closeModal(); if (pid) { patientModal(pid); setTimeout(() => { const el = document.querySelector(`input[name="pd_${tid}"]`); if (el) { el.closest('.plan').scrollIntoView({ block: 'center', behavior: 'smooth' }); el.focus(); } }, 80); } return; }
     if (act === 'mkficha' && ent && ent.pid) {
       // Se recrea con el mismo id, así quedan enlazados todos sus turnos.
       try { await Store.setPatient(ent.pid, { name: pname(ent), phone: ent.phone || '', plans: {}, pros: [M.proId], created: Date.now(), updated: Date.now() }); const pid = ent.pid; closeModal(); toast('Ficha creada'); setTimeout(() => patientModal(pid), 400); }
@@ -1517,11 +1537,26 @@ function openSlot(date, h, d, m, eid) {
       if (M && my === absTok) showAbs(a);
     }, 200);
   };
+  // Ingreso: si el día tocado no está entre los días pactados, la primera sesión va en este turno y las demás siguen los días marcados.
+  const syncIng = () => {
+    const r = $('#ingrow'); if (!r) return; const ds = chosenDays(); const n = parseInt(f.count.value, 10) || 1;
+    r.hidden = !!M.tid || isTraining() || n < 2 || !ds.length || ds.includes(d);
+    $('#inglbl').textContent = `Ingresa en este turno (${labelDate(M.date)} ${med ? tm(h, m) : hh(h)}) y después sigue los días marcados`;
+  };
+  const ingOn = () => { const r = $('#ingrow'); return !!r && !r.hidden && $('#ingchk').checked; };
+  const contFrom = () => { const nx = fmt(addDays(parse(M.date), 1)); const fr = fromDate(); return fr > nx ? fr : nx; };
   const updatePrev = () => { updatePrev0(); refreshAbs(); };
   const updatePrev0 = () => {
+    syncIng();
     const out = $('#prev'); const ds = chosenDays(); const from = fromDate();
     const n = Math.max(1, parseInt(f.count.value, 10) || 1);
     if (!ds.length) { out.textContent = 'Elegí al menos un día.'; return; }
+    if (ingOn()) {
+      let last = M.date, c = 1;
+      for (const x of candidates(contFrom(), ds, weeksFor(n, ds))) { c++; last = x.date; if (c >= n) break; }
+      const dl = ds.map(x => `${DAYS_S[x]} ${fmtH(x)}`).join(', ');
+      out.textContent = `Ingresa el ${labelDate(M.date)} y sigue con ${n - 1} ${unit} los ${dl}. La última cae aprox. el ${labelDate(last)}.`; return;
+    }
     if (isTraining()) {
       const until = monthAfter(from), fq = f.freq.value;
       const n2 = [...candidates(from, ds, 6)].filter(x => x.date < until).length;
@@ -1593,7 +1628,7 @@ function openSlot(date, h, d, m, eid) {
     sug.innerHTML = res.map(([id, p]) => `<button type="button" class="sugi" data-sug="${id}"><b>${esc(p.name)}</b><small>${esc([p.dni, p.insurance, planActive(p).length ? 'En tratamiento' : 'Sin tratamiento activo'].filter(Boolean).join(' · '))}</small></button>`).join('');
   };
   af.addEventListener('input', e => { if (e.target.name === 'name') renderSug(); if (e.target.name === 'count') updatePrev(); });
-  af.addEventListener('change', e => { if (e.target.name === 'd' || e.target.name === 'from') updatePrev(); if (e.target.name === 'planSel') applyPlanSel(); if (e.target.name === 'stype' || e.target.name === 'freq') { syncType(); updatePrev(); } });
+  af.addEventListener('change', e => { if (e.target.name === 'd' || e.target.name === 'from' || e.target.id === 'ingchk') updatePrev(); if (e.target.name === 'planSel') applyPlanSel(); if (e.target.name === 'stype' || e.target.name === 'freq') { syncType(); updatePrev(); } });
   af.addEventListener('click', e => {
     const sg = e.target.closest('[data-sug]'); if (sg) link(sg.dataset.sug);
     if (e.target.closest('[data-unlink]')) unlink();
@@ -1645,13 +1680,23 @@ function openSlot(date, h, d, m, eid) {
     let abs = null;
     if (!only && !training && count > 1) { try { abs = await absenceCheck(M.proId, startDate, M.h, chosen, count); } catch (er) { abs = null; } }
     if (abs && !pact && !(await confirmBox(absenceText(abs, pro, count) + ' ¿Agendar igual?', 'Igual agendar', 'Volver', 'Pausa de más de una semana', true))) return;
+    const first = !only && ingOn() ? { date: M.date, d, h: M.h, m: med ? M.m : null } : null;
     const btn = af.querySelector('button[type=submit]'); btn.disabled = true;
     try {
-      const r = await addSessions({ pause: abs ? { from: abs.from, to: abs.to, days: abs.span, pact, by: S.me, at: Date.now() } : null, proId: M.proId, startDate, h: M.h, m: M.m, hours, sob: !!(so && so.checked), days: chosen, count, pid: M.pid, tid: M.tid,
-        name, dni: f.dni.value.trim(), phone: f.phone.value.trim(), insurance: f.insurance.value.trim(), affiliate: f.affiliate.value.trim(), dx: f.dx.value.trim(), note: f.note.value.trim(), type, spec, freq, practice, until: training ? monthAfter(startDate) : null, firstOnly: only });
+      const args = { pause: abs ? { from: abs.from, to: abs.to, days: abs.span, pact, by: S.me, at: Date.now() } : null, proId: M.proId, startDate: first ? contFrom() : startDate, first, h: M.h, m: M.m, hours, sob: !!(so && so.checked), days: chosen, count, pid: M.pid, tid: M.tid,
+        name, dni: f.dni.value.trim(), phone: f.phone.value.trim(), insurance: f.insurance.value.trim(), affiliate: f.affiliate.value.trim(), dx: f.dx.value.trim(), note: f.note.value.trim(), type, spec, freq, practice, until: training ? monthAfter(startDate) : null, firstOnly: only };
+      // Turnos con el cupo completo: se avisa y se pregunta si van como sobreturno o se saltean.
+      const pv = await addSessions(Object.assign({}, args, { dry: true }));
+      if (pv.full && pv.full.length) {
+        const c = await choiceBox(`${pv.full.length === 1 ? 'Esta fecha tiene' : 'Estas fechas tienen'} el cupo completo: ${datesList(pv.full)}. ${FULL_Q}`, 'Cupo completo',
+          fullOpts('Agendar como sobreturno', 'Saltear esas fechas', 'Volver'));
+        if (!c) { btn.disabled = false; return; }
+        args.sobFull = c === 'sob';
+      }
+      const r = await addSessions(args);
       if (!r.ok) toast('No se pudo agendar: los turnos están completos, fuera del horario o en días cerrados.');
       else if (only) toast('Primera sesión agendada. Tocala en la agenda para agendar las restantes.');
-      else toast(`${r.ok} ${r.ok === 1 ? 'sesión agendada' : 'sesiones agendadas'}${r.first ? ' desde el ' + labelDate(r.first) : ''}` + (r.skipped ? ` · ${r.skipped} fechas salteadas (completas o fuera de horario)` : ''));
+      else toast(`${r.ok} ${r.ok === 1 ? 'sesión agendada' : 'sesiones agendadas'}${r.first ? ' desde el ' + labelDate(r.first) : ''}` + (args.sobFull && r.full.length ? ` · ${r.full.length} como sobreturno` : '') + (r.ingSkip ? ' · el turno de ingreso estaba completo o cerrado: arranca en los días pactados' : '') + (r.skipped ? ` · ${r.skipped} fechas salteadas (completas o fuera de horario)` : ''));
       if (r.ok) { Drafts.set(dk, null); M.draftChanged = true; closeModal(); return; } // turno confirmado: se cierra
     } catch (er) { console.error(er); toast('No se pudo guardar. Revisá tu permiso de edición.'); }
     btn.disabled = false;
@@ -1739,7 +1784,7 @@ async function addSessions(o) {
   // de inicio, aunque sea una sola sesión, en vez de tomar esa fecha tal cual (que podría ser un sábado o un feriado).
   const cont = !!pl || !!o.cont;
   if (pl) { count = Math.min(count, pl.total - pl.placed); if (count <= 0) return { ok: 0, skipped: 0 }; if (o.dx) pl.dx = o.dx; }
-  else { tid = 't' + uid(); pl = pt.plans[tid] = { proId: o.proId, total: count, placed: 0, recUsed: 0, dx: o.dx || '', status: 'activo', type: o.type || 'rehabilitacion', ...(o.spec ? { spec: o.spec } : {}), ...(o.freq ? { freq: o.freq } : {}), ...(o.practice ? { practice: o.practice } : {}), ...(o.until ? { until: o.until } : {}), ...(o.cont ? { cont: o.cont } : {}), start: o.startDate, created: now, pat: newPat }; }
+  else { tid = 't' + uid(); pl = pt.plans[tid] = { proId: o.proId, total: count, placed: 0, recUsed: 0, dx: o.dx || '', status: 'activo', type: o.type || 'rehabilitacion', ...(o.spec ? { spec: o.spec } : {}), ...(o.freq ? { freq: o.freq } : {}), ...(o.practice ? { practice: o.practice } : {}), ...(o.until ? { until: o.until } : {}), ...(o.cont ? { cont: o.cont } : {}), start: o.first ? o.first.date : o.startDate, created: now, pat: newPat }; }
   const fresh = !o.tid;
   const monthDates = () => [...candidates(o.startDate, o.days, 6)].filter(x => x.date < pl.until);
   let cands;
@@ -1751,24 +1796,33 @@ async function addSessions(o) {
     // Entrenamiento: todas las fechas de los días elegidos dentro del mes (lo que no entra se saltea).
     if (fresh) count = 999;
     cands = monthDates();
+  } else if (o.first) {
+    // Ingreso: la primera sesión va en el turno tocado (aunque ese día no sea de los pactados); las demás siguen el esquema.
+    cands = [{ d: o.first.d, date: o.first.date, hr: { h: o.first.h, m: o.first.m }, ing: true }, ...candidates(o.startDate, o.days, weeksFor(count, o.days))];
   } else cands = count === 1 && !cont ? [{ d: parse(o.startDate).getDay(), date: o.startDate }] : candidates(o.startDate, o.days, weeksFor(count, o.days));
-  let ok = 0, skipped = 0, n = pl.placed, lastPlaced = '', firstPlaced = '';
+  let ok = 0, skipped = 0, n = pl.placed, lastPlaced = '', firstPlaced = '', ingSkip = false; const full = [];
   let curWk = null, curDoc = null, curId = null, changed = false;
-  const flush = async () => { if (curDoc && changed) await Store.setAgenda(curId, curDoc); changed = false; };
-  for (const { d, date } of cands) {
+  // o.dry: solo calcula (fechas con cupo completo, primera y última) sin guardar nada.
+  const flush = async () => { if (!o.dry && curDoc && changed) await Store.setAgenda(curId, curDoc); changed = false; };
+  for (const c of cands) {
+    const { d, date } = c;
     if (ok >= count) break;
     const wk = mondayKey(date);
     if (wk !== curWk) { await flush(); curWk = wk; curId = wk + '_' + o.proId; curDoc = (await Store.getAgenda(curId)) || { week: wk, proId: o.proId, slots: {} }; curDoc.slots = curDoc.slots || {}; }
-    const hr = hourOf(d); const key = slotKey(date, hr.h, med ? hr.m : null); const arr = curDoc.slots[key] || [];
+    const hr = c.hr || hourOf(d); const key = slotKey(date, hr.h, med ? hr.m : null); const arr = curDoc.slots[key] || [];
     const occ = arr.filter(occupies); const reg = occ.filter(p => !p.sob).length, sobN = occ.length - reg;
-    const fits = med ? (o.sob ? sobN < S.cfg.sobre : reg < 1) : occ.length < capAt(pro, hr.h);
-    if (!works(pro, d, hr.h, pl.type) || isClosed(date) || blockAt(curDoc, date, hr.h) || !fits) { skipped++; continue; }
+    let fits = med ? (o.sob ? sobN < S.cfg.sobre : reg < 1) : occ.length < capAt(pro, hr.h); let asSob = med && o.sob;
+    const shut = !works(pro, d, hr.h, pl.type) || isClosed(date) || blockAt(curDoc, date, hr.h) || (!med && capAt(pro, hr.h) === 0);
+    // Cupo completo: se anota para avisar; si se eligió sobreturno, entra como sobreturno (mientras queden sobreturnos).
+    if (!shut && !fits && !(med && o.sob)) { full.push(date); if (o.sobFull && sobN < S.cfg.sobre) { fits = true; asSob = true; } }
+    if (shut || !fits) { if (c.ing) ingSkip = true; else skipped++; continue; }
     n++;
     const entry = { id: uid(), name: o.name, phone: o.phone, note: o.note, pid, tid, n, series: tid, status: 'prog', by: S.me };
-    if (med && o.sob) entry.sob = true;
+    if (asSob) entry.sob = true;
     arr.push(entry); curDoc.slots[key] = arr; ok++; changed = true; if (date > lastPlaced) lastPlaced = date; if (!firstPlaced || date < firstPlaced) firstPlaced = date;
   }
   await flush();
+  if (o.dry) return { ok, skipped, pid, first: firstPlaced, last: lastPlaced, ingSkip, full };
   if (pl.until && !fresh && !o.firstOnly) pl.total = (pl.placed || 0) + ok; // restantes del pase: lo que entró
   if (pl.until && fresh && !o.firstOnly) pl.total = ok; // el pase del mes queda con las sesiones que se pudieron cargar
   if (ok > 0 && o.pause) { pl.pauses = (pl.pauses || []).filter(x => x.from !== o.pause.from); pl.pauses.push(o.pause); }
@@ -1777,7 +1831,7 @@ async function addSessions(o) {
     if (o.tid && !o.firstOnly) pl.pat = newPat;   // si se cambiaron los días, queda el nuevo esquema del tratamiento
     await Store.setPatient(pid, pt);
   }
-  return { ok, skipped, pid, first: firstPlaced };
+  return { ok, skipped, pid, first: firstPlaced, last: lastPlaced, ingSkip, full };
 }
 
 /* ---- sesiones restantes y continuación, desde una sesión ya agendada ---- */
@@ -2217,7 +2271,7 @@ function patientModal(pid) {
         <div class="row2">
           <label class="fld"><span>Sesiones totales <small>(${pl.placed || 0} agendadas)</small></span><input type="number" name="tot_${tid}" min="1" max="200" value="${pl.total}"></label>
           <label class="fld"><span>Recuperos usados <small>(máx. ${S.cfg.maxRec})</small></span><input type="number" name="rec_${tid}" min="0" max="${S.cfg.maxRec}" value="${pl.recUsed || 0}"></label></div>
-        ${pl.status === 'activo' ? `<div class="fld"><span>Días de atención <small>(se usan al continuar y al reprogramar)</small></span><div class="chips">${ORDER.filter(x => S.cfg.days.includes(x) || (pl.pat && pl.pat[x])).map(x => `<label class="chip"><input type="checkbox" name="pd_${tid}" value="${x}" ${pl.pat && pl.pat[x] ? 'checked' : ''}><span>${DAYS_S[x]}</span></label>`).join('')}</div></div>` : ''}
+        ${pl.status === 'activo' ? planDaysHTML(tid, pl) : ''}
         <label class="fld"><span>Se factura en</span><select name="bm_${tid}">${billMonthOptionsHTML(pl, fmt(nowBA()).slice(0, 7))}</select></label>
         <label class="fld" style="margin-bottom:0"><span>Estado</span><select name="st_${tid}"><option value="activo"${pl.status === 'activo' ? ' selected' : ''}>En curso</option><option value="finalizado"${pl.status !== 'activo' ? ' selected' : ''}>Finalizado</option></select></label></div>`).join('')}
       ${isNew ? '' : `<div class="lbl" style="margin:10px 0 6px">Historia clínica</div>
@@ -2266,29 +2320,224 @@ function patientModal(pid) {
       cur.plans = cur.plans || {}; cur.pros = cur.pros || [];
       cur.pros = isSec() ? prosState.slice() : [...new Set([...cur.pros, ...prosState])];
       Object.assign(cur, { name, dni: f.dni.value.trim(), phone: f.phone.value.trim(), insurance: f.insurance.value.trim(), affiliate: f.affiliate.value.trim(), notes: f.notes.value.trim(), payCat: +f.payCat.value || 0, updated: Date.now() });
+      const changes = [], counts = [];
       Object.entries(cur.plans).forEach(([tid, pl]) => {
         if (!f['dx_' + tid]) return;
         pl.dx = f['dx_' + tid].value.trim();
         if (f['ty_' + tid]) setPlanType(pl, f['ty_' + tid].value);
-        pl.total = Math.max(pl.placed || 0, Math.max(1, parseInt(f['tot_' + tid].value, 10) || pl.total));
+        // Cantidad de sesiones: si sube se ofrece agendar las nuevas; si baja por debajo de las agendadas, se ofrece sacar las últimas pendientes.
+        const oldTot = pl.total, want = Math.max(1, parseInt(f['tot_' + tid].value, 10) || pl.total), plc = pl.placed || 0;
+        pl.total = want;
+        if (want !== oldTot && f['st_' + tid].value === 'activo') {
+          if (want > oldTot && want > plc) counts.push({ tid, add: true });
+          else if (want < plc) counts.push({ tid, trim: plc - want, oldTot });
+        } else if (want < plc) pl.total = plc;
         pl.recUsed = Math.max(0, Math.min(S.cfg.maxRec, parseInt(f['rec_' + tid].value, 10) || 0));
         pl.status = f['st_' + tid].value;
         pl.billMonth = f['bm_' + tid].value || null;
-        // Días de atención: los días nuevos toman la hora de los que ya tenía el esquema.
+        // Días y horario pactados: si cambian, después se ofrece reacomodar las sesiones pendientes.
         const pdIn = [...e.target.querySelectorAll(`input[name="pd_${tid}"]`)];
         const pds = pdIn.filter(x => x.checked).map(x => +x.value);
         if (pdIn.length && pds.length) {
-          const old = pl.pat || {}; const base = Object.values(old)[0] || { h: S.cfg.open, m: null };
-          pl.pat = Object.fromEntries(pds.map(x => [x, old[x] || { h: base.h, m: base.m == null ? null : base.m }]));
+          const np = Object.fromEntries(pds.map(x => { const [hv, mv] = String(f[`ph_${tid}_${x}`].value).split(':'); return [x, { h: +hv, m: mv == null ? null : +mv }]; }));
+          if (patKey(np) !== patKey(pl.pat)) {
+            const fr = f['pf_' + tid] && f['pf_' + tid].value;
+            // En curso: el esquema nuevo se guarda junto con el reacomodo (así "deshacer" vuelve todo junto).
+            if (f['st_' + tid].value === 'activo') changes.push({ tid, pat: np, from: /^\d{4}-\d{2}-\d{2}$/.test(fr || '') ? fr : fmt(addDays(nowBA(), 1)) });
+            else pl.pat = np;
+          }
         }
       });
       // Historia clínica: se editan las notas propias (o todas, desde administración); vacía = se borra.
       if (Array.isArray(cur.history)) cur.history = cur.history.map(n => { const el = f['hn_' + n.id]; return el ? { ...n, text: el.value.trim() } : n; }).filter(n => (n.text || '').trim());
       const nn = f.newnote && f.newnote.value.trim();
       if (nn) (cur.history = cur.history || []).push({ id: uid(), ts: Date.now(), by: S.me, byName: (S.users[S.me] || {}).name || '', text: nn });
-      await Undo.run((isNew ? 'Crear paciente ' : 'Editar ficha de ') + name, () => Store.setPatient(id, cur)); toast(isNew ? 'Paciente creado' : 'Cambios guardados'); closeModal();
+      await Undo.run((isNew ? 'Crear paciente ' : 'Editar ficha de ') + name, () => Store.setPatient(id, cur));
+      if ((changes.length || counts.length) && !isNew) {
+        closeModal();
+        for (const c of changes) await offerRepattern(id, c.tid, c.pat, c.from, name);
+        for (const c of counts) { if (c.add) await offerExtend(id, c.tid, name); else await offerTrim(id, c.tid, c.trim, c.oldTot, name); }
+        return;
+      }
+      toast(isNew ? 'Paciente creado' : 'Cambios guardados'); closeModal();
     } catch (er) { $('#ferr').textContent = 'No se pudo guardar. Revisá tu permiso de edición.'; }
   };
+}
+
+/* ================= días pactados y cantidad de sesiones de un tratamiento ================= */
+const patKey = pat => ORDER.filter(d => pat && pat[d]).map(d => d + '@' + pat[d].h + ':' + (pat[d].m == null ? '' : pat[d].m)).join(',');
+const patLabel = (pat, med) => ORDER.filter(d => pat && pat[d]).map(d => `${DAYS_S[d]} ${med ? tm(pat[d].h, pat[d].m) : hh(pat[d].h)}`).join(', ');
+// Opciones de horario para un día: las horas en que el profesional atiende (en médicos, cada turno de consulta).
+function patTimeOpts(pro, d, sel, type) {
+  const med = isMed(pro); const step = med ? (S.cfg.medMin || 20) : 60; let s = '', found = false;
+  for (let t = S.cfg.open * 60; t < S.cfg.close * 60; t += step) {
+    const h = Math.floor(t / 60), m = t % 60; if (!works(pro, d, h, type)) continue;
+    const v = med ? h + ':' + m : String(h);
+    const on = !!sel && sel.h === h && (!med || (sel.m || 0) === m); if (on) found = true;
+    s += `<option value="${v}"${on ? ' selected' : ''}>${med ? tm(h, m) : hh(h)}</option>`;
+  }
+  if (sel && !found) s = `<option value="${med ? sel.h + ':' + (sel.m || 0) : sel.h}" selected>${med ? tm(sel.h, sel.m) : hh(sel.h)} (fuera de horario)</option>` + s;
+  return s || `<option value="${S.cfg.open}">${hh(S.cfg.open)}</option>`;
+}
+function planDaysHTML(tid, pl) {
+  const pro = S.users[pl.proId]; const pat = pl.pat || {}; const base = pat[planDays(pl)[0]] || null;
+  const days = ORDER.filter(x => S.cfg.days.includes(x) || pat[x]);
+  return `<div class="fld"><span>Días y horario pactados <small>(si los cambiás, las sesiones pendientes se reacomodan solas)</small></span>
+    <div class="pdays">${days.map(x => `<div class="pday"><label class="chip"><input type="checkbox" name="pd_${tid}" value="${x}" ${pat[x] ? 'checked' : ''} onchange="this.closest('.pday').querySelector('select').disabled=!this.checked"><span>${DAYS_S[x]}</span></label>
+      <select name="ph_${tid}_${x}" aria-label="Horario del ${DAYS[x]}" ${pat[x] ? '' : 'disabled'}>${patTimeOpts(pro, x, pat[x] || base, pl.type)}</select></div>`).join('')}</div></div>
+    <label class="fld"><span>Reacomodar las pendientes desde</span><input type="date" name="pf_${tid}" value="${fmt(addDays(nowBA(), 1))}" min="${todayStr()}" style="max-width:200px"></label>`;
+}
+
+// Reacomoda las sesiones pendientes de un tratamiento al nuevo esquema de días, desde 'from'.
+// No toca realizadas, faltas, canceladas ni recuperos. Un día con licencia, feriado o fuera de horario se saltea;
+// un turno completo se saltea o, si se eligió (sob), la sesión entra como sobreturno. apply=false: solo vista previa.
+async function repatternPlan(pid, tid, pat, from, apply, sob) {
+  const res = { total: 0, moved: 0, unplaced: 0, full: 0, fullDates: [], sob: 0, lic: 0, closed: 0, off: 0, first: '', last: '', oldLast: '' };
+  const pt = await Store.getPatient(pid); const plan = pt && pt.plans && pt.plans[tid]; if (!plan) return res;
+  const proId = plan.proId; const pro = S.users[proId]; if (!pro || !canEditAgenda(proId)) return res;
+  const med = isMed(pro);
+  const today = todayStr(); if (from < today) from = today;
+  const byDate = await fetchEntries(proId, from, fmt(addDays(parse(from), 420)));
+  const pend = []; let keptLast = '';
+  Object.entries(byDate).forEach(([date, list]) => list.forEach(p => {
+    if (p.pid !== pid || p.tid !== tid) return;
+    if ((p.status || 'prog') === 'prog' && !p.rec) pend.push({ date, id: p.id, k: p._k, n: p.n || 0 });
+    else if (occupies(p) && date > keptLast) keptLast = date;
+  }));
+  pend.sort((a, b) => a.date.localeCompare(b.date) || (a.n - b.n) || a.k.localeCompare(b.k, undefined, { numeric: true }));
+  res.total = pend.length; if (!pend.length) return res;
+  res.oldLast = pend[pend.length - 1].date;
+  const docs = {}; const dirty = new Set();
+  const getDoc = async wk => { const id = wk + '_' + proId; if (!docs[id]) { docs[id] = (await Store.getAgenda(id)) || { week: wk, proId, slots: {} }; docs[id].slots = docs[id].slots || {}; } return docs[id]; };
+  const ents = [];
+  for (const x of pend) {                                                        // se sacan de su lugar actual
+    const wk = mondayKey(x.date); const doc = await getDoc(wk); const arr = doc.slots[x.k] || [];
+    const i = arr.findIndex(p => p.id === x.id); if (i < 0) continue;
+    const ent = arr.splice(i, 1)[0]; if (arr.length) doc.slots[x.k] = arr; else delete doc.slots[x.k];
+    dirty.add(wk + '_' + proId); ents.push({ ent, x, wasSob: !!ent.sob }); delete ent.sob;
+  }
+  let cursor = 0; const start = parse(from);
+  for (const it of ents) {                                                       // cada una al próximo día del nuevo esquema con lugar
+    let placed = false;
+    while (cursor <= 420 && !placed) {
+      const dt = addDays(start, cursor); cursor++;
+      const d = dt.getDay(); const slot = pat[d]; if (!slot) continue;
+      const date = fmt(dt); if (isClosed(date)) { res.closed++; continue; }
+      const wk = mondayKey(date); const doc = await getDoc(wk);
+      if (blockAt(doc, date, slot.h)) { res.lic++; continue; }
+      if (!works(pro, d, slot.h, plan.type) || (!med && capAt(pro, slot.h) === 0)) { res.off++; continue; }
+      const key = slotKey(date, slot.h, med ? (slot.m || 0) : null); const arr = doc.slots[key] || [];
+      const occ = arr.filter(occupies); const reg = occ.filter(p => !p.sob).length, sobN = occ.length - reg;
+      if (!(med ? reg < 1 : occ.length < capAt(pro, slot.h))) {
+        res.fullDates.push(date);
+        if (sob && sobN < S.cfg.sobre) { it.ent.sob = true; res.sob++; } else { res.full++; continue; }
+      }
+      arr.push(it.ent); doc.slots[key] = arr; dirty.add(wk + '_' + proId); placed = true;
+      if (date !== it.x.date || key !== it.x.k || !!it.ent.sob !== it.wasSob) res.moved++;
+      if (!res.first) res.first = date; if (date > res.last) res.last = date;
+    }
+    if (!placed) { if (it.wasSob) it.ent.sob = true; const wk = mondayKey(it.x.date); const doc = await getDoc(wk); (doc.slots[it.x.k] = doc.slots[it.x.k] || []).push(it.ent); res.unplaced++; if (it.x.date > res.last) res.last = it.x.date; }
+  }
+  if (!apply) return res;
+  await Undo.run('Reacomodar días de ' + (pt.name || 'paciente'), async () => {
+    for (const id of dirty) await Store.setAgenda(id, docs[id]);
+    const pt2 = await Store.getPatient(pid); const pl2 = pt2 && pt2.plans && pt2.plans[tid];
+    if (pl2) { pl2.pat = pat; const nl = [res.last, keptLast].sort().pop(); if (nl) pl2.lastDate = nl; await Store.setPatient(pid, pt2); }
+  });
+  return res;
+}
+// Guarda solo el esquema de días de un tratamiento (cuando no se reacomoda nada).
+async function savePlanPat(pid, tid, pat, name) {
+  await Undo.run('Días de ' + (name || 'paciente'), async () => { const pt = await Store.getPatient(pid); const pl = pt && pt.plans && pt.plans[tid]; if (pl) { pl.pat = pat; await Store.setPatient(pid, pt); } });
+}
+async function offerRepattern(pid, tid, pat, from, name) {
+  const pt = await Store.getPatient(pid); const pl = pt && pt.plans && pt.plans[tid]; const pro = pl && S.users[pl.proId];
+  if (!pro || !canEditAgenda(pl.proId)) { await savePlanPat(pid, tid, pat, name); toast('Días guardados. Las sesiones ya agendadas no se movieron porque no tenés permiso sobre esa agenda.'); return; }
+  const med = isMed(pro);
+  let pv; try { pv = await repatternPlan(pid, tid, pat, from, false); } catch (e) { console.error(e); await savePlanPat(pid, tid, pat, name); toast('Días guardados, pero no se pudo calcular el reacomodo.'); return; }
+  if (!pv.total) { await savePlanPat(pid, tid, pat, name); toast(`Días guardados (${patLabel(pat, med)}). No hay sesiones pendientes desde el ${labelDate(from)} para reacomodar.`); return; }
+  const sk = [pv.lic && `${pv.lic} por licencia o agenda cancelada`, pv.closed && `${pv.closed} por feriado`, pv.off && `${pv.off} por estar fuera del horario de ${pro.name}`].filter(Boolean);
+  const msg = `${name}: ${pv.total} ${pv.total === 1 ? 'sesión pendiente' : 'sesiones pendientes'} desde el ${labelDate(from)} pasan a ${patLabel(pat, med)}. `
+    + `La primera queda el ${labelDate(pv.first || from)} y la última el ${labelDate(pv.last)}${pv.oldLast && pv.oldLast !== pv.last ? ` (antes terminaba el ${labelDate(pv.oldLast)})` : ''}${pv.fullDates.length ? ', si se saltean los turnos completos' : ''}. `
+    + (sk.length ? `Se saltean fechas: ${sk.join(', ')}. ` : '')
+    + (pv.unplaced ? `Atención: ${pv.unplaced} no encontraron lugar y se dejan en su fecha actual. ` : '')
+    + 'Las sesiones realizadas, faltas y recuperos no se tocan.';
+  const keep = async () => { await savePlanPat(pid, tid, pat, name); toast('Días guardados. Las sesiones ya agendadas quedaron en sus fechas.'); };
+  let sob = false;
+  if (pv.fullDates.length) {
+    const c = await choiceBox(msg + `\n\nCupo completo ${pv.fullDates.length === 1 ? 'en esta fecha' : 'en estas fechas'}: ${datesList(pv.fullDates)}. ${FULL_Q}`, 'Reacomodar sesiones',
+      fullOpts('Reacomodar con sobreturno', 'Reacomodar salteando esas fechas', 'Dejarlas como están'));
+    if (!c) return keep();
+    sob = c === 'sob';
+  } else if (!(await confirmBox(msg, 'Reacomodar', 'Dejarlas como están', 'Reacomodar sesiones', true))) return keep();
+  try {
+    const r = await repatternPlan(pid, tid, pat, from, true, sob);
+    toast(`${r.moved} ${r.moved === 1 ? 'sesión reacomodada' : 'sesiones reacomodadas'}. Termina el ${labelDate(r.last)}` + (r.sob ? `. ${r.sob} como sobreturno` : '') + (r.unplaced ? `. ${r.unplaced} sin lugar quedaron en su fecha` : ''));
+  } catch (e) { console.error(e); toast('No se pudo reacomodar. Probá de nuevo.'); }
+}
+// Agrega al final de un tratamiento en curso las sesiones que le faltan agendar, en sus días pactados.
+async function offerExtend(pid, tid, name) {
+  const pt = await Store.getPatient(pid); const pl = pt && pt.plans && pt.plans[tid]; if (!pl) return;
+  const n = pl.total - (pl.placed || 0); if (n <= 0) return;
+  const pro = S.users[pl.proId]; const days = planDays(pl);
+  const later = `Quedan ${n} ${n === 1 ? 'sesión' : 'sesiones'} por agendar: se cargan desde la agenda con "Agendar las restantes".`;
+  if (!pro || !canEditAgenda(pl.proId) || !days.length || pl.until) { toast('Cantidad guardada. ' + later); return; }
+  const med = isMed(pro); const d0 = pl.pat[days[0]]; const hourOf = x => patHour(pl, x, { h: d0.h, m: d0.m }, med);
+  const startDate = await nextPlanDate(pl.proId, pl, fmt(addDays(nowBA(), 1)), days, hourOf);
+  const args = { proId: pl.proId, startDate, h: d0.h, m: med ? d0.m : null, hours: Object.fromEntries(days.map(x => [x, hourOf(x)])), sob: false, days, count: n, pid, tid,
+    name: pt.name, dni: pt.dni || '', phone: pt.phone || '', insurance: pt.insurance || '', affiliate: pt.affiliate || '', dx: '', note: '' };
+  const pv = await addSessions(Object.assign({}, args, { dry: true }));
+  if (!pv.ok) { toast('Cantidad guardada, pero no hay fechas libres con sus días. ' + later); return; }
+  const msg = `${name}: el tratamiento pasa a ${pl.total} sesiones. ¿Agendo ${n === 1 ? 'la que falta' : 'las ' + n + ' que faltan'} a continuación (${patLabel(pl.pat, med)})? Irían del ${labelDate(pv.first)} al ${labelDate(pv.last)}.`;
+  if (pv.full.length) {
+    const c = await choiceBox(msg + `\n\nCupo completo ${pv.full.length === 1 ? 'en esta fecha' : 'en estas fechas'}: ${datesList(pv.full)}. ${FULL_Q}`, 'Agregar sesiones',
+      fullOpts('Agendar con sobreturno', 'Agendar salteando esas fechas', 'Después'));
+    if (!c) { toast('Cantidad guardada. ' + later); return; }
+    args.sobFull = c === 'sob';
+  } else if (!(await confirmBox(msg, 'Agendar', 'Después', 'Agregar sesiones', true))) { toast('Cantidad guardada. ' + later); return; }
+  try {
+    const r = await addSessions(args);
+    toast(`${r.ok} ${r.ok === 1 ? 'sesión agregada' : 'sesiones agregadas'}, hasta el ${labelDate(r.last)}` + (args.sobFull && r.full.length ? ` · ${r.full.length} como sobreturno` : ''));
+  } catch (e) { console.error(e); toast('No se pudo agendar. Probá de nuevo.'); }
+}
+// Saca las últimas k sesiones pendientes de un tratamiento (nunca realizadas, faltas ni recuperos).
+async function trimPlan(pid, tid, k, apply) {
+  const res = { n: 0, dates: [], last: '' };
+  const pt = await Store.getPatient(pid); const pl = pt && pt.plans && pt.plans[tid]; if (!pl) return res;
+  const proId = pl.proId; if (!S.users[proId] || !canEditAgenda(proId)) return res;
+  const today = todayStr();
+  const byDate = await fetchEntries(proId, today, fmt(addDays(nowBA(), 420)));
+  const pend = []; const keep = [];
+  Object.entries(byDate).forEach(([date, list]) => list.forEach(p => {
+    if (p.pid !== pid || p.tid !== tid) return;
+    if ((p.status || 'prog') === 'prog' && !p.rec) pend.push({ date, id: p.id, k: p._k, n: p.n || 0 }); else if (occupies(p)) keep.push(date);
+  }));
+  pend.sort((a, b) => b.date.localeCompare(a.date) || (b.n - a.n));
+  const take = pend.slice(0, k); res.n = take.length; res.dates = take.map(x => x.date).reverse();
+  res.last = [...keep, ...pend.slice(k).map(x => x.date)].sort().pop() || '';
+  if (!apply || !take.length) return res;
+  await Undo.run('Bajar sesiones de ' + (pt.name || 'paciente'), async () => {
+    const docs = {};
+    for (const x of take) {
+      const id = mondayKey(x.date) + '_' + proId; if (!(id in docs)) docs[id] = await Store.getAgenda(id);
+      const doc = docs[id]; const arr = (doc && doc.slots && doc.slots[x.k]) || []; const i = arr.findIndex(p => p.id === x.id); if (i < 0) continue;
+      arr.splice(i, 1); if (!arr.length) delete doc.slots[x.k];
+    }
+    for (const id in docs) if (docs[id]) await Store.setAgenda(id, docs[id]);
+    const pt2 = await Store.getPatient(pid); const pl2 = pt2 && pt2.plans && pt2.plans[tid];
+    if (pl2) { pl2.placed = Math.max(0, (pl2.placed || 0) - take.length); pl2.total = Math.max(pl2.total, pl2.placed, 1); pl2.lastDate = res.last || (pl2.lastDate && pl2.lastDate < today ? pl2.lastDate : ''); await Store.setPatient(pid, pt2); }
+  });
+  return res;
+}
+async function offerTrim(pid, tid, k, oldTot, name) {
+  const restore = async () => { const pt = await Store.getPatient(pid); const pl = pt && pt.plans && pt.plans[tid]; if (pl) { pl.total = Math.max(oldTot, pl.placed || 0); await Store.setPatient(pid, pt); } };
+  let pv; try { pv = await trimPlan(pid, tid, k, false); } catch (e) { console.error(e); pv = { n: 0 }; }
+  if (!pv.n) { await restore(); toast('No se pudo bajar la cantidad: no hay sesiones pendientes para sacar (las realizadas y las faltas no se borran).'); return; }
+  const msg = `${name}: para bajar la cantidad se ${pv.n === 1 ? 'saca la última sesión pendiente' : 'sacan las últimas ' + pv.n + ' sesiones pendientes'} (${datesList(pv.dates)}).`
+    + (pv.n < k ? ` Solo se pueden sacar ${pv.n}: las realizadas y las faltas no se borran.` : '') + (pv.last ? ` El tratamiento termina el ${labelDate(pv.last)}.` : '');
+  if (!(await confirmBox(msg, 'Sacar sesiones', 'Dejar como estaba', 'Bajar cantidad de sesiones'))) { await restore(); toast('La cantidad de sesiones quedó como estaba.'); return; }
+  try { const r = await trimPlan(pid, tid, k, true); toast(`${r.n} ${r.n === 1 ? 'sesión quitada' : 'sesiones quitadas'} de la agenda`); }
+  catch (e) { console.error(e); await restore(); toast('No se pudo quitar. Probá de nuevo.'); }
 }
 
 /* ================= meses (ym = 'AAAA-MM') ================= */
@@ -3559,7 +3808,7 @@ function viewConfig() {
       <div class="fld"><span>Valor por sesión según categoría de pago <small>(opcional: completa solo el monto facturado)</small></span>
         <div class="row4">${[1, 2, 3, 4].map(k => `<label class="fld" style="margin:0"><span style="font-weight:500">Categoría ${k}</span><input type="text" name="cp${k}" inputmode="decimal" placeholder="$ 0" value="${esc(numFmt((c.catPrices || {})[k] || null))}"></label>`).join('')}</div></div>
       <label class="fld"><span>Duración de la consulta médica</span><select name="medMin" style="max-width:160px">${[10, 15, 20, 30].map(v => `<option value="${v}"${v === c.medMin ? ' selected' : ''}>${v} minutos</option>`).join('')}</select></label>
-      <label class="fld"><span>Sobreturnos máximos por consulta <small>(los asigna el médico)</small></span><input type="number" name="sobre" min="0" max="5" value="${c.sobre}" style="max-width:120px"></label>
+      <label class="fld"><span>Sobreturnos máximos por turno <small>(consultas médicas y turnos completos de kinesiología)</small></span><input type="number" name="sobre" min="0" max="5" value="${c.sobre}" style="max-width:120px"></label>
       <label class="fld"><span>Recuperos máximos por tratamiento <small>(sesiones que se pueden reprogramar)</small></span><input type="number" name="maxRec" min="0" max="10" value="${c.maxRec}" style="max-width:120px"></label>
       <label class="fld"><span>Aviso de fin de tratamiento <small>(cuántas sesiones programadas le quedan al paciente)</small></span><input type="number" name="endReminder" min="1" max="10" value="${c.endReminder}" style="max-width:120px"></label>
       <label class="fld"><span>Roles de kinesiología <small>(uno por línea)</small></span><textarea name="roles" rows="8">${esc((c.roles || []).join('\n'))}</textarea></label>
