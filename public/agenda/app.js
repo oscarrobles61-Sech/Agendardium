@@ -1321,7 +1321,7 @@ function entryHTML(p, can) {
     if (left > 0 && liveSt(p)) acts.unshift(['rest', `Agendar ${left === 1 ? 'la sesión restante' : 'las ' + left + ' restantes'}`]);
     if (isFinalSes(p) && !hasContinuation(pt, p.tid)) acts.unshift(['cont', 'Agendar continuación']);
   }
-  if (can && pt && pl && pl.status === 'activo' && p.tid && !pl.until) acts.push(['dias', 'Cambiar días']);
+  if (can && pt && pl && pl.status === 'activo' && p.tid) acts.push(['dias', 'Cambiar días']);
   if (pt) acts.push(['ficha', 'Ficha']);
   else if (can && p.pid) acts.push(['mkficha', 'Crear ficha']); // turno de un paciente cuya ficha se borró
   return `<li class="${st === 'falto' || st === 'rec-done' ? 'dim' : ''}"><div class="pinfo"><b>${esc(pname(p))}</b>${tags.map(t => `<span class="tag ${t[1]}">${esc(t[0])}</span>`).join('')}
@@ -2242,8 +2242,9 @@ function patientModal(pid, only) {
   const isNew = !pid; const p = isNew ? { name: '', plans: {}, pros: [] } : S.patients[pid];
   if (!p) return;
   M = null;
-  // Tratamientos: desde un turno, solo el de ese turno. En la ficha se ocultan los finalizados que quedaron sin ninguna sesión.
-  const plans = planAll(p).filter(([tid, pl]) => only ? tid === only : !(pl.status !== 'activo' && !(pl.placed || 0)));
+  // Tratamientos: desde un turno, solo el de ese turno. En la ficha se ocultan los que quedaron sin ninguna sesión
+  // (se borraron o cancelaron todas antes de marcar asistencia), estén finalizados o no.
+  const plans = planAll(p).filter(([tid, pl]) => only ? tid === only : (pl.placed || 0) > 0);
   let prosState = (p.pros || []).slice(); if (isNew && !isSec() && !prosState.includes(S.me)) prosState.push(S.me);
   const prosBoxHTML = () => {
     const others = Object.entries(S.users).filter(([id, u]) => isPro(u) && !prosState.includes(id)).sort(byName);
@@ -2423,7 +2424,9 @@ async function repatternPlan(pid, tid, pat, from, apply, sob) {
     while (cursor <= 420 && !placed) {
       const dt = addDays(start, cursor); cursor++;
       const d = dt.getDay(); const slot = pat[d]; if (!slot) continue;
-      const date = fmt(dt); if (isClosed(date)) { res.closed++; continue; }
+      const date = fmt(dt);
+      if (plan.until && date >= plan.until) { cursor = 1e9; break; }        // entrenamiento: no se pasa del mes del pase
+      if (isClosed(date)) { res.closed++; continue; }
       const wk = mondayKey(date); const doc = await getDoc(wk);
       if (blockAt(doc, date, slot.h)) { res.lic++; continue; }
       if (!works(pro, d, slot.h, plan.type) || (!med && capAt(pro, slot.h) === 0)) { res.off++; continue; }
@@ -2461,7 +2464,7 @@ async function offerRepattern(pid, tid, pat, from, name) {
   const msg = `${name}: ${pv.total} ${pv.total === 1 ? 'sesión pendiente' : 'sesiones pendientes'} desde el ${labelDate(from)} pasan a ${patLabel(pat, med)}. `
     + `La primera queda el ${labelDate(pv.first || from)} y la última el ${labelDate(pv.last)}${pv.oldLast && pv.oldLast !== pv.last ? ` (antes terminaba el ${labelDate(pv.oldLast)})` : ''}${pv.fullDates.length ? ', si se saltean los turnos completos' : ''}. `
     + (sk.length ? `Se saltean fechas: ${sk.join(', ')}. ` : '')
-    + (pv.unplaced ? `Atención: ${pv.unplaced} no encontraron lugar y se dejan en su fecha actual. ` : '')
+    + (pv.unplaced ? `Atención: ${pv.unplaced} no encontraron lugar${pl.until ? ' antes del fin del pase (' + labelDate(fmt(addDays(parse(pl.until), -1))) + ')' : ''} y se dejan en su fecha actual. ` : '')
     + 'Las sesiones realizadas, faltas y recuperos no se tocan.';
   const keep = async () => { await savePlanPat(pid, tid, pat, name); toast('Días guardados. Las sesiones ya agendadas quedaron en sus fechas.'); };
   let sob = false;
