@@ -252,6 +252,36 @@ const Store = (() => {
         catch (e) { if (e && e.status === 409) conflictToast(e.message); throw e; }
       }
       L.agenda[id] = clone(d); persist(); notify();
+    },
+    // Varias semanas en un solo pedido: { id: semana o null }. Cada una recuerda su revisión, igual que getAgenda.
+    async getAgendas(ids) {
+      const out = {};
+      if (!ids.length) return out;
+      if (db) {
+        for (const s of await db.getMany('agenda', ids)) {
+          if (!s.exists) { agNew[s.id] = s.rev || 0; out[s.id] = null; continue; }
+          const d = clone(s.data()); agRev.set(d, s.rev || 0); out[s.id] = d;
+        }
+        return out;
+      }
+      ids.forEach(id => { out[id] = clone(L.agenda[id] || null); });
+      return out;
+    },
+    // Copia de una semana leída, para modificarla, que conserva la revisión con que se leyó.
+    forkAgenda(d) { const c = clone(d); if (agRev.has(d)) agRev.set(c, agRev.get(d)); return c; },
+    // Guarda juntas semanas de agenda y fichas de pacientes ([{ c: 'agenda'|'patients', id, d }]), en una sola
+    // transacción: se guarda todo o nada. Las semanas llevan su revisión como en setAgenda (409 si alguien guardó en el medio).
+    async saveMany(list) {
+      if (db) {
+        const writes = list.map(w => w.c === 'agenda' ? { col: 'agenda', id: w.id, data: w.d, ifRev: agRev.has(w.d) ? agRev.get(w.d) : (agNew[w.id] || 0) } : { col: w.c, id: w.id, data: w.d });
+        let revs;
+        try { revs = await db.batch(writes); }
+        catch (e) { if (e && e.status === 409) conflictToast(e.message); throw e; }
+        list.forEach((w, i) => { if (w.c === 'agenda') { agRev.set(w.d, revs[i] || 0); delete agNew[w.id]; } });
+        return;
+      }
+      list.forEach(w => { if (w.c === 'agenda') L.agenda[w.id] = clone(w.d); else if (w.c === 'patients') L.patients[w.id] = clone(w.d); });
+      persist(); notify();
     }
   };
 })();
@@ -394,6 +424,19 @@ const Undo = (() => {
   hook('agenda', 'getAgenda', 'setAgenda');
   hook('patients', 'getPatient', 'setPatient', 'delPatient');
   hook('billing', 'getBilling', 'setBilling');
+  // Lecturas y guardados de a varios: misma foto y mismo registro de diferencias que de a uno.
+  {
+    const rawGets = Store.getAgendas, rawMany = Store.saveMany;
+    Store.getAgendas = async ids => { const r = await rawGets(ids); const t = Date.now(); ids.forEach(id => { snaps['agenda/' + id] = { d: clone(r[id]), t }; }); return r; };
+    Store.saveMany = async list => {
+      if (busy) return rawMany(list);
+      const before = await Promise.all(list.map(w => { const s = snaps[w.c + '/' + w.id]; return s && Date.now() - s.t < SNAP_MS ? s.d : RAW[w.c].get(w.id); }));
+      const r = await rawMany(list); const t = Date.now();
+      list.forEach((w, i) => { snaps[w.c + '/' + w.id] = { d: clone(w.d), t }; record(w.c, w.id, before[i], clone(w.d)); });
+      return r;
+    };
+  }
+
 
   return {
     // Agrupa todo lo que escribe una acción del usuario en un solo paso de "deshacer".
@@ -1700,13 +1743,38 @@ function openSlot(date, h, d, m, eid) {
         if (!c) { btn.disabled = false; return; }
         args.sobFull = c === 'sob'; args.reader = agendaReader(M.proId);
       }
-      const r = await addSessions(args);
+      // Apenas están calculados los turnos se muestran en la agenda y se cierra la ventana, sin esperar al servidor.
+      // Si el guardado falla, la agenda vuelve a como estaba y el borrador queda para reintentar.
+      let undoPaint = null; const draft = Drafts.get(dk), mine = M;
+      args.onSave = list => { undoPaint = paintSaved(list); Drafts.set(dk, null); if (M === mine) { M.draftChanged = true; closeModal(); } };
+      let r;
+      try { r = await addSessions(args); }
+      catch (er) {
+        if (!undoPaint) throw er;
+        console.error(er); undoPaint(); if (draft) Drafts.set(dk, draft); if (S.tab === 'agenda') renderView(true);
+        toast('No se pudo guardar el turno. Quedó como borrador: abrí el horario y volvé a confirmarlo.'); return;
+      }
       if (!r.ok) toast('No se pudo agendar: los turnos están completos, fuera del horario o en días cerrados.');
       else if (only) toast('Primera sesión agendada. Tocala en la agenda para agendar las restantes.');
       else toast(`${r.ok} ${r.ok === 1 ? 'sesión agendada' : 'sesiones agendadas'}${r.first ? ' desde el ' + labelDate(r.first) : ''}` + (args.sobFull && r.full.length ? ` · ${r.full.length} como sobreturno` : '') + (r.ingSkip ? ' · el turno de ingreso estaba completo o cerrado: arranca en los días pactados' : '') + (r.skipped ? ` · ${r.skipped} fechas salteadas (completas o fuera de horario)` : ''));
-      if (r.ok) { Drafts.set(dk, null); M.draftChanged = true; closeModal(); return; } // turno confirmado: se cierra
+      if (r.ok) { if (M === mine) { Drafts.set(dk, null); M.draftChanged = true; closeModal(); } return; } // turno confirmado: se cierra
     } catch (er) { console.error(er); toast('No se pudo guardar. Revisá tu permiso de edición.'); }
     btn.disabled = false;
+  };
+}
+
+// Muestra en la agenda y en las fichas lo que se está guardando, sin esperar la respuesta del servidor (la próxima
+// actualización trae lo mismo desde la base). Devuelve una función que deja todo como estaba, si el guardado falla.
+function paintSaved(list) {
+  const prevA = {}, prevP = {};
+  for (const w of list) {
+    if (w.c === 'agenda' && w.d && w.d.week === S.week && (isSec() || w.d.proId === S.me)) { prevA[w.id] = S.agenda[w.id]; S.agenda[w.id] = clone(w.d); }
+    else if (w.c === 'patients') { prevP[w.id] = S.patients[w.id]; S.patients[w.id] = clone(w.d); }
+  }
+  if (S.tab === 'agenda' && Object.keys(prevA).length) renderGrid();
+  return () => {
+    for (const [id, d] of Object.entries(prevA)) { if (d === undefined) delete S.agenda[id]; else S.agenda[id] = d; }
+    for (const [id, d] of Object.entries(prevP)) { if (d === undefined) delete S.patients[id]; else S.patients[id] = d; }
   };
 }
 
@@ -1721,8 +1789,16 @@ const isProAbsence = b => !!b && !/^(Cierre del centro|Feriado)/i.test(b.reason 
 // Quien la usa para escribir no debe tocar el objeto devuelto salvo para guardarlo (la simulación trabaja sobre una copia).
 function agendaReader(proId) {
   const m = new Map();
-  const get = wk => { if (!m.has(wk)) { const p = Store.getAgenda(wk + '_' + proId); p.catch(() => {}); m.set(wk, p); } return m.get(wk); };
-  get.prefetch = (from, weeks) => { let x = parse(mondayKey(from)); for (let i = 0; i < weeks; i++) { get(fmt(x)); x = addDays(x, 7); } };
+  // Las semanas que faltan se piden todas en un solo pedido (antes, un pedido por semana).
+  const load = wks => {
+    const need = [...new Set(wks)].filter(wk => !m.has(wk)); if (!need.length) return;
+    const all = Store.getAgendas(need.map(wk => wk + '_' + proId));
+    need.forEach(wk => { const p = all.then(r => r[wk + '_' + proId] || null); p.catch(() => {}); m.set(wk, p); });
+  };
+  const span = (from, weeks) => { let x = parse(mondayKey(from)); const l = []; for (let i = 0; i < weeks; i++) { l.push(fmt(x)); x = addDays(x, 7); } return l; };
+  // Si falta una semana (el recorrido siguió más allá de lo previsto), se traen también las 7 siguientes.
+  const get = wk => { if (!m.has(wk)) load(span(wk, 8)); return m.get(wk); };
+  get.prefetch = (from, weeks) => load(span(from, weeks));
   return get;
 }
 async function absenceCheck(proId, startDate, h, days, count, reader) {
@@ -1798,7 +1874,12 @@ const extraText = (pl, n) => {
 async function addSessions(o) {
   if (!canEditAgenda(o.proId)) throw new Error('permiso');
   const pro = S.users[o.proId]; const med = isMed(pro); const cap = S.cfg.cap; const now = Date.now();
-  let pid = o.pid; let pt = pid ? await Store.getPatient(pid) : null;
+  // Las semanas se empiezan a pedir ya, al mismo tiempo que la ficha (antes la ficha iba primero y después la agenda).
+  const rd = o.reader || agendaReader(o.proId);
+  { const d0 = o.first ? o.first.date : o.startDate; if (!o.firstOnly && /^\d{4}-\d{2}-\d{2}$/.test(d0 || '')) rd.prefetch(d0, Math.min(12, Math.ceil((o.count || 1) / Math.max(1, o.days.length)) + 1)); }
+  // La ficha leída por la simulación de hace un instante (menos de 5 s) se reusa; si no, se vuelve a leer.
+  if (o.pid && !(rd.pt && rd.pt.id === o.pid && Date.now() - rd.pt.t < 5000)) rd.pt = { id: o.pid, t: Date.now(), p: Store.getPatient(o.pid) };
+  let pid = o.pid; let pt = pid ? clone(await rd.pt.p) : null;
   const isNewPt = !pt;
   if (!pt) { pid = 'p' + uid(); pt = { name: '', plans: {}, pros: [], created: now }; }
   Object.assign(pt, { name: o.name, dni: o.dni, phone: o.phone, insurance: o.insurance, affiliate: o.affiliate, updated: now });
@@ -1831,7 +1912,6 @@ async function addSessions(o) {
   let ok = 0, skipped = 0, n = pl.placed, lastPlaced = '', firstPlaced = '', ingSkip = false; const full = [];
   // o.dry: solo calcula (fechas con cupo completo, primera y última) sin guardar nada, sobre una copia de cada semana.
   // Las semanas se leen con o.reader (compartido con la simulación y el aviso de ausencia) y se guardan todas juntas al final.
-  const rd = o.reader || agendaReader(o.proId);
   if (!o.firstOnly) rd.prefetch(o.first ? o.first.date : o.startDate, pl.until ? 6 : Math.min(12, Math.ceil(count / Math.max(1, o.days.length)) + (count > 1 ? 1 : 0)));
   const wdocs = new Map(), dirty = new Set();
   const weekDoc = async wk => {
@@ -1854,7 +1934,6 @@ async function addSessions(o) {
     if (asSob) entry.sob = true;
     arr.push(entry); curDoc.slots[key] = arr; ok++; dirty.add(wk); if (date > lastPlaced) lastPlaced = date; if (!firstPlaced || date < firstPlaced) firstPlaced = date;
   }
-  if (!o.dry) await Promise.all([...dirty].map(wk => Store.setAgenda(wk + '_' + o.proId, wdocs.get(wk))));
   if (o.dry) return { ok, skipped, pid, first: firstPlaced, last: lastPlaced, ingSkip, full };
   // Se pidieron más sesiones que las que quedaban: el tratamiento se amplía hasta cubrirlas.
   if (!fresh && !pl.until && !o.firstOnly && ok > 0 && pl.placed + count > pl.total) pl.total = pl.placed + count;
@@ -1864,7 +1943,11 @@ async function addSessions(o) {
   if (ok > 0) {
     pl.placed += ok; if (lastPlaced > (pl.lastDate || '')) pl.lastDate = lastPlaced;
     if (o.tid && !o.firstOnly) pl.pat = newPat;   // si se cambiaron los días, queda el nuevo esquema del tratamiento
-    await Store.setPatient(pid, pt);
+    // Semanas y ficha en un solo pedido y una sola transacción: se guarda todo o nada.
+    const list = [...dirty].map(wk => ({ c: 'agenda', id: wk + '_' + o.proId, d: wdocs.get(wk) })).concat([{ c: 'patients', id: pid, d: pt }]);
+    // o.onSave: la pantalla puede mostrar los turnos ya mismo, sin esperar la respuesta del servidor.
+    if (o.onSave) { try { o.onSave(list); } catch (e) { console.error(e); } }
+    await Store.saveMany(list);
   }
   return { ok, skipped, pid, first: firstPlaced, last: lastPlaced, ingSkip, full };
 }
