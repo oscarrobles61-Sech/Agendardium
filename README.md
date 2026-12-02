@@ -130,9 +130,21 @@ En Ajustes → Copias de seguridad, cada copia tiene **Borrar**, y **Borrar las 
 - En el alta de un paciente, **Agendar solo la primera sesión** carga únicamente ese turno; el tratamiento queda con la
   cantidad prevista. Al tocar la sesión en la agenda aparece **Agendar las N restantes** (mismos días, horario,
   feriados y cupos de siempre).
-- La **última sesión** del tratamiento (la que llega al total, aunque sea un recupero) se pinta de verde con la marca FIN. Al tocarla aparece
+- La **última sesión** del tratamiento (la última con número, cuando ya están agendadas todas, aunque sea un recupero) se pinta de verde con la marca FIN. Al tocarla aparece
   **Agendar continuación**: se elige la cantidad y los días, y se crea un tratamiento nuevo enlazado al anterior
   (en entrenamiento, el mes siguiente del pase).
+
+## Numeración de sesiones y faltas
+
+- El número de cada sesión sale del **orden por fecha y hora** dentro del tratamiento, no queda fijo. Si una sesión se
+  reagenda (por ejemplo, el martes es feriado y el paciente viene el miércoles), todas las sesiones del tratamiento se
+  renumeran solas. Vale para todos los tipos de sesión y para todo lo que mueve turnos: **Reagendar** en la agenda,
+  **Reagendar** en Pacientes → **Sesiones**, cambio de días, reprogramar canceladas, recuperos, sobreturnos y **Deshacer**.
+- Llevan número las sesiones que se hacen o se van a hacer (pendientes y realizadas, recuperos incluidos).
+  Las **faltas no ocupan número**: se cuentan aparte (Falta 1, Falta 2…), y se ven en Pacientes → Sesiones y en el
+  detalle de cada sesión ("2 faltas en el tratamiento"). Las **canceladas** no ocupan número ni cuentan como falta.
+- Los tratamientos cargados antes se renumeran solos en segundo plano la primera vez que se abre la agenda
+  (cada profesional los suyos; secretaría, todos).
 
 ## Borradores de turnos
 

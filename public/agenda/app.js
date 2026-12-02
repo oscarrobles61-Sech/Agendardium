@@ -271,12 +271,12 @@ const Store = (() => {
     forkAgenda(d) { const c = clone(d); if (agRev.has(d)) agRev.set(c, agRev.get(d)); return c; },
     // Guarda juntas semanas de agenda y fichas de pacientes ([{ c: 'agenda'|'patients', id, d }]), en una sola
     // transacción: se guarda todo o nada. Las semanas llevan su revisión como en setAgenda (409 si alguien guardó en el medio).
-    async saveMany(list) {
+    async saveMany(list, opts) {
       if (db) {
         const writes = list.map(w => w.c === 'agenda' ? { col: 'agenda', id: w.id, data: w.d, ifRev: agRev.has(w.d) ? agRev.get(w.d) : (agNew[w.id] || 0) } : { col: w.c, id: w.id, data: w.d });
         let revs;
         try { revs = await db.batch(writes); }
-        catch (e) { if (e && e.status === 409) conflictToast(e.message); throw e; }
+        catch (e) { if (e && e.status === 409 && !(opts && opts.silent)) conflictToast(e.message); throw e; }
         list.forEach((w, i) => { if (w.c === 'agenda') { agRev.set(w.d, revs[i] || 0); delete agNew[w.id]; } });
         return;
       }
@@ -285,6 +285,11 @@ const Store = (() => {
     }
   };
 })();
+
+// Acceso directo a la base, sin pasar por "deshacer" (lo usa la renumeración de fondo de las sesiones).
+const StoreRaw = { getAgendas: Store.getAgendas, saveMany: Store.saveMany, getPatient: Store.getPatient };
+// Campos de numeración que se guardan en cada sesión (ver "numeración de sesiones").
+const NUM_FIELDS = ['n', 'f', 'last', 'nv'];
 
 /* ================= deshacer (cada usuario deshace solo lo suyo) ================= */
 // Cada escritura sobre agenda, fichas o registro mensual guarda la diferencia exacta que produjo (qué turnos o campos
@@ -297,11 +302,13 @@ const Undo = (() => {
   const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
   const canon = v => Array.isArray(v) ? v.map(canon) : isObj(v) ? Object.fromEntries(Object.keys(v).sort().filter(k => v[k] != null).map(k => [k, canon(v[k])])) : v === undefined ? null : v;
   const eq = (a, b) => JSON.stringify(canon(a)) === JSON.stringify(canon(b));
+  // La numeración de las sesiones (n, f, last, nv) se recalcula sola: no impide deshacer un turno agregado.
+  const unNum = x => { if (!isObj(x)) return x; const c = Object.assign({}, x); NUM_FIELDS.forEach(k => delete c[k]); return c; };
   const idArr = a => a.every(x => isObj(x) && x.id != null);
   const simple = a => a.every(x => x == null || typeof x !== 'object');
   const LABELS = { agenda: 'Cambio en la agenda', patients: 'Cambio en la ficha del paciente', billing: 'Cambio en el registro mensual' };
   const KEY = () => 'agenda_deshacer_v1:' + S.me;
-  let cur = null, busy = false; const snaps = {}; const listeners = new Set();
+  let cur = null, busy = false; const snaps = {}; const listeners = new Set(); const beforeCommit = new Set();
 
   /* ---- diferencia entre dos versiones de un documento: lista de operaciones {p: ruta, b: antes, a: después} ---- */
   function diff(a, b, path, ops) {
@@ -371,7 +378,7 @@ const Undo = (() => {
       if (idx >= 0) return false;
       t.splice(Math.min(op.i == null ? t.length : op.i, t.length), 0, clone(op.b)); return true;
     }
-    if (idx < 0 || op.b !== undefined || !eq(t[idx], op.a)) return false;
+    if (idx < 0 || op.b !== undefined || !eq(unNum(t[idx]), unNum(op.a))) return false;
     t.splice(idx, 1); return true;                  // se había agregado: se quita
   }
 
@@ -443,8 +450,12 @@ const Undo = (() => {
     run(label, fn) {
       if (cur) return fn();
       const g = cur = { l: typeof label === 'function' ? label() : label, w: [] };
-      return Promise.resolve().then(fn).finally(() => { cur = null; commit(g); });
+      // Antes de cerrar el paso se corren los ajustes que dependen de lo escrito (renumerar sesiones), así entran en el mismo "deshacer".
+      const before = async () => { for (const h of beforeCommit) { try { await h(); } catch (e) { console.error(e); } } };
+      return Promise.resolve().then(fn).finally(() => before().finally(() => { cur = null; commit(g); }));
     },
+    onBeforeCommit(f) { beforeCommit.add(f); },
+    active: () => !!cur,
     wrap(label, fn) { return function (...a) { return Undo.run(typeof label === 'function' ? () => label(...a) : label, () => fn.apply(this, a)); }; },
     peek() { const st = load(); return st.length ? st[st.length - 1] : null; },
     count: () => load().length,
@@ -456,9 +467,125 @@ const Undo = (() => {
       try { for (const w of g.w.slice().reverse()) { const [o, s] = await applyWrite(w); ok += o; skipped += s; } }
       finally { busy = false; }
       save(load().filter(x => x.id !== g.id));
-      return { label: g.l, ok, skipped };
+      return { label: g.l, ok, skipped, writes: g.w };
     }
   };
+})();
+
+
+/* ================= numeración de sesiones ================= */
+// El número de sesión no queda fijo: sale del orden por fecha y hora de las sesiones del tratamiento.
+// Llevan número solo las que se hacen o se van a hacer (pendientes y realizadas, recuperos y sobreturnos incluidos).
+// Las faltas no ocupan número: se cuentan aparte (f = falta 1, 2, …; una falta recuperada sigue contando como falta).
+// Las canceladas no ocupan número ni cuentan como falta. 'last' marca la última sesión con número; nv = versión.
+// Cada vez que una acción agrega, saca, mueve o cambia el estado de una sesión, al terminar se renumera su tratamiento
+// (dentro del mismo paso de "deshacer"). Los tratamientos cargados antes se renumeran solos en segundo plano.
+const numCat = p => { const st = p.status || 'prog'; return st === 'prog' || st === 'asist' ? 'N' : st === 'falto' || st === 'rec-done' ? 'F' : 'C'; };
+// Semanas donde buscar las sesiones de un tratamiento (con margen: una sesión pudo moverse antes del inicio o después del final).
+function planWeeks(pl) {
+  const today = todayStr();
+  const from = [pl.start || '', pl.created ? fmt(atBA(pl.created)) : ''].filter(Boolean).sort()[0] || today;
+  const to = [pl.lastDate || '', today, pl.until || '', from].sort().pop();
+  const weeks = []; for (let d = addDays(mondayOf(parse(from)), -35); fmt(d) <= fmt(addDays(parse(to), 35)); d = addDays(d, 7)) weeks.push(fmt(d));
+  return weeks;
+}
+// Ordena las sesiones de un tratamiento ([{ date, h, m, p }]) y calcula su numeración. Devuelve el resumen.
+function numberSessions(list) {
+  list.sort((a, b) => a.date.localeCompare(b.date) || a.h - b.h || (a.m || 0) - (b.m || 0) || (a.p.n || 0) - (b.p.n || 0) || String(a.p.id).localeCompare(String(b.p.id)));
+  let n = 0, f = 0, fRec = 0, cx = 0;
+  list.forEach(x => { const c = numCat(x.p); x.want = { n: null, f: null };
+    if (c === 'N') x.want.n = ++n; else if (c === 'F') { x.want.f = ++f; if (x.p.status === 'rec-done') fRec++; } else cx++; });
+  for (let i = list.length - 1; i >= 0; i--) if (list[i].want.n) { list[i].want.last = true; break; }
+  return { done: n, faltas: f, faltasRec: fRec, cancel: cx };
+}
+const Renum = (() => {
+  const sigs = {}; const pending = new Set(); let timer = null;
+  const sigOf = doc => { const m = new Map();
+    Object.entries((doc && doc.slots) || {}).forEach(([k, arr]) => (arr || []).forEach(p => { if (p && p.pid && p.tid) m.set(p.id, p.pid + '|' + p.tid + '|' + k + '|' + numCat(p)); }));
+    return m; };
+  const pk = s => s.split('|').slice(0, 2).join('|');
+  const seen = (id, doc) => { sigs[id] = sigOf(doc); };
+  // Compara la semana guardada con como se leyó: los tratamientos con sesiones nuevas, quitadas, movidas o que pasaron a falta/cancelada.
+  function wrote(id, doc) {
+    const old = sigs[id], nw = sigOf(doc); sigs[id] = nw;
+    if (!old) { nw.forEach(s => pending.add(pk(s))); }
+    else { nw.forEach((s, e) => { const o = old.get(e); if (o !== s) { pending.add(pk(s)); if (o) pending.add(pk(o)); } }); old.forEach((s, e) => { if (!nw.has(e)) pending.add(pk(s)); }); }
+    if (pending.size && !Undo.active()) { clearTimeout(timer); timer = setTimeout(() => Undo.run('Renumerar sesiones', flush), 300); }
+  }
+  // Renumera un tratamiento. raw: sin pasar por "deshacer" y sin avisos de conflicto (para lo que corre de fondo).
+  async function plan(pid, tid, raw) {
+    const pt = await (raw ? StoreRaw : Store).getPatient(pid);
+    const pl = pt && pt.plans && pt.plans[tid]; if (!pl || !pl.proId || !canEditAgenda(pl.proId)) return 0;
+    const ids = planWeeks(pl).map(wk => wk + '_' + pl.proId);
+    const docs = await (raw ? StoreRaw.getAgendas(ids) : Store.getAgendas(ids));
+    const list = [];
+    ids.forEach(id => { const doc = docs[id]; if (!doc || !doc.slots) return;
+      Object.entries(doc.slots).forEach(([k, arr]) => (arr || []).forEach(p => { if (p.pid === pid && p.tid === tid) { const q = k.split('_'); list.push({ id, date: q[0], h: +q[1], m: q[2] != null ? +q[2] : null, p }); } })); });
+    numberSessions(list);
+    const dirty = new Set();
+    list.forEach(x => { const p = x.p, w = x.want; let ch = false;
+      const set = (k, v) => { if (v == null || v === false) { if (k in p) { delete p[k]; ch = true; } } else if (p[k] !== v) { p[k] = v; ch = true; } };
+      set('n', w.n); set('f', w.f); set('last', !!w.last); set('nv', 1);
+      if (ch) dirty.add(x.id); });
+    if (!dirty.size) return 0;
+    const writes = [...dirty].map(id => ({ c: 'agenda', id, d: docs[id] }));
+    for (let i = 0; i < writes.length; i += 60) {             // el servidor acepta hasta 60 escrituras por pedido
+      const part = writes.slice(i, i + 60);
+      if (raw) await StoreRaw.saveMany(part, { silent: true }); else await Store.saveMany(part);
+    }
+    return dirty.size;
+  }
+  async function flush() {
+    while (pending.size) {
+      const k = pending.values().next().value; pending.delete(k);
+      const [pid, tid] = k.split('|');
+      try { await plan(pid, tid, false); } catch (e) { console.error('renumerar', k, e); }
+    }
+  }
+  Undo.onBeforeCommit(flush);
+  // Lecturas: se recuerda cómo estaba cada semana. Escrituras: se anotan los tratamientos afectados.
+  const g1 = Store.getAgenda, g2 = Store.getAgendas, s1 = Store.setAgenda, s2 = Store.saveMany;
+  Store.getAgenda = async id => { const d = await g1(id); seen(id, d); return d; };
+  Store.getAgendas = async ids => { const r = await g2(ids); ids.forEach(id => seen(id, r[id])); return r; };
+  Store.setAgenda = async (id, d) => { const r = await s1(id, d); wrote(id, d); return r; };
+  Store.saveMany = async (list, opts) => { const r = await s2(list, opts); list.forEach(w => { if (w.c === 'agenda') wrote(w.id, w.d); }); return r; };
+
+  // Después de deshacer: se renumeran (de fondo) los tratamientos de las sesiones que tocó lo deshecho.
+  async function afterUndo(writes) {
+    const keys = new Set(); const add = p => { if (p && p.pid && p.tid) keys.add(p.pid + '|' + p.tid); };
+    const ids = [];
+    (writes || []).forEach(w => { if (w.c !== 'agenda') return; ids.push(w.d);
+      if (w.k === 'del' || w.k === 'new') Object.values(((w.before || w.after) || {}).slots || {}).forEach(a => (a || []).forEach(add));
+      else (w.ops || []).forEach(op => { add(op.a); add(op.b); }); });
+    if (ids.length) {                                   // cambios de estado: el tratamiento se busca por la sesión
+      const docs = await StoreRaw.getAgendas([...new Set(ids)]);
+      const eids = new Set(); (writes || []).forEach(w => (w.ops || []).forEach(op => (op.p || []).forEach(s => { if (s && s.id != null) eids.add(s.id); })));
+      Object.values(docs).forEach(doc => Object.values((doc && doc.slots) || {}).forEach(a => (a || []).forEach(p => { if (eids.has(p.id)) add(p); })));
+    }
+    for (const k of keys) { const [pid, tid] = k.split('|'); try { await plan(pid, tid, true); } catch (e) { console.error('renumerar', k, e); } }
+  }
+  // Tratamientos cargados antes de la numeración por fecha: se renumeran una vez por navegador, de a uno y de fondo.
+  let migrating = false;
+  async function migrate() {
+    if (migrating || !S.me) return; migrating = true;
+    const KEY = 'agenda_renum_v1';
+    let done = {}; try { done = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) {}
+    try {
+      const todo = [];
+      Object.entries(S.patients).forEach(([pid, pt]) => Object.entries((pt && pt.plans) || {}).forEach(([tid, pl]) => {
+        if (pl && pl.proId && canEditAgenda(pl.proId) && !done[pid + '|' + tid]) todo.push([pid, tid, pl.lastDate || pl.start || '']); }));
+      todo.sort((a, b) => b[2].localeCompare(a[2]));     // primero los más recientes
+      let ch = 0;
+      for (const [pid, tid] of todo) {
+        if (!S.me) break;
+        try { ch += await plan(pid, tid, true); done[pid + '|' + tid] = 1; try { localStorage.setItem(KEY, JSON.stringify(done)); } catch (e) {} }
+        catch (e) { console.error('renumerar', pid, tid, e); }
+        await new Promise(r => setTimeout(r, 150));
+      }
+      if (ch && S.tab === 'agenda') renderView(true);
+    } finally { migrating = false; }
+  }
+  return { flush, plan, afterUndo, migrate };
 })();
 
 /* ================= estado ================= */
@@ -681,7 +808,7 @@ function render() {
   if (sig !== S.sig) { S.sig = sig; renderShell(); }
   startBackupTimer();
   if (!unsubNews) unsubNews = Store.watchNews(map => { S.news = map; if (S.tab === 'home') renderNews(); });
-  if (!unsubPat) unsubPat = Store.watchPatients(map => { S.patients = map; if (S.tab === 'patients') renderPatientList(); if (S.tab === 'home') renderReminders(); refreshSlot(); });
+  if (!unsubPat) unsubPat = Store.watchPatients(map => { S.patients = map; if (S.tab === 'patients') renderPatientList(); if (S.tab === 'home') renderReminders(); refreshSlot(); if (!S.renumAt) { S.renumAt = 1; setTimeout(() => Renum.migrate(), 3000); } });
   renderView(false);
   startAvisos();
   startPresence();
@@ -690,7 +817,7 @@ function render() {
 
 function logout(silent) {
   stopAvisos(); stopPresence();
-  S.me = null; S.sig = ''; S.tab = 'home'; S.proId = null; S.pruned = false; S.pins = null; S.uso = null; usoAlert.done = false;
+  S.me = null; S.sig = ''; S.renumAt = 0; S.tab = 'home'; S.proId = null; S.pruned = false; S.pins = null; S.uso = null; usoAlert.done = false;
   if (unsubAg) { unsubAg(); unsubAg = null; } agKey = '';
   stopBackupTimer();
   if (unsubPat) { unsubPat(); unsubPat = null; } S.patients = {};
@@ -936,6 +1063,7 @@ async function doUndo() {
   if (!(await confirmBox(`Se deshace tu última acción: ${g.l}. Lo que hicieron otras personas no se modifica.`, 'Deshacer', 'Cancelar', '¿Deshacer la última acción?', true))) return;
   try {
     const r = await Undo.undo(); if (!r) return;
+    try { await Renum.afterUndo(r.writes); } catch (er) { console.error(er); }
     toast(!r.ok && r.skipped ? 'No se pudo deshacer: otra persona ya modificó esos datos.'
       : r.skipped ? `Deshecho: ${r.label}. Algunos cambios se dejaron porque otra persona los modificó después.` : `Deshecho: ${r.label}`);
     if (S.tab === 'patients') loadPatientsMonth(); else renderView(true);
@@ -1326,7 +1454,12 @@ const doneSt = p => p.status === 'asist' || p.status === 'rec-done';
 const liveSt = p => { const st = p.status || 'prog'; return st !== 'falto' && st !== 'rec-done' && st !== 'cancel'; };
 const isFirstSes = p => p.n === 1 && liveSt(p) && !(planOf(p) || {}).cont;
 // Última sesión: la que llega al total del tratamiento, se haya recuperado o no (si se recuperó, la marcada es el recupero).
-const isFinalSes = p => { const pl = planOf(p); return !!(pl && pl.total > 1 && p.n >= pl.total && (p.status || 'prog') !== 'rec-done'); };
+// Con la numeración por fecha (nv) es la última sesión con número, cuando ya no quedan sesiones por agendar.
+const isFinalSes = p => { const pl = planOf(p); if (!pl || !(pl.total > 1)) return false;
+  if (p.nv) return !!p.last && liveSt(p) && (pl.placed || 0) >= pl.total;
+  return p.n >= pl.total && (p.status || 'prog') !== 'rec-done'; };
+// Texto del número de una sesión: "Sesión 3/10", "Falta 1", "Cancelada".
+const sesLabel = (p, pl) => p.n ? `Sesión ${p.n}${pl ? '/' + pl.total : ''}` : p.nv && p.f ? `Falta ${p.f}` : (p.status === 'cancel' ? 'Cancelada, sin número' : `Sesión ?${pl ? '/' + pl.total : ''}`);
 const hasContinuation = (pt, tid) => Object.values((pt && pt.plans) || {}).some(x => x.cont === tid);
 function prowHTML(p) {
   const st = p.status || 'prog'; const first = isFirstSes(p);
@@ -1344,7 +1477,7 @@ function entryHTML(p, can) {
   if (st === 'falto') tags.push(['Faltó', 'no']);
   if (st === 'rec-done') tags.push(['Recuperada', '']);
   if (st === 'cancel') tags.push(['Cancelada', 'no']);
-  if (pl) tags.push([`Sesión ${p.n || '?'}/${pl.total}`, '']);
+  if (pl) tags.push([sesLabel(p, pl), '']);
   if (planTypeText(pl)) tags.push([planTypeText(pl), '']);
   const info = [st === 'cancel' && p.cancelReason, pt && pt.insurance, pl && pl.dx, (pt && pt.phone) || p.phone, p.note].filter(Boolean);
   const acts = [];
@@ -1367,10 +1500,28 @@ function entryHTML(p, can) {
   if (can && pt && pl && pl.status === 'activo' && p.tid) acts.push(['dias', 'Cambiar días']);
   if (pt) acts.push(['ficha', 'Ficha']);
   else if (can && p.pid) acts.push(['mkficha', 'Crear ficha']); // turno de un paciente cuya ficha se borró
-  return `<li class="${st === 'falto' || st === 'rec-done' ? 'dim' : ''}"><div class="pinfo"><b>${esc(pname(p))}</b>${tags.map(t => `<span class="tag ${t[1]}">${esc(t[0])}</span>`).join('')}
+  return `<li class="${st === 'falto' || st === 'rec-done' ? 'dim' : ''}"><div class="pinfo"><b>${esc(pname(p))}</b>${tags.map(t => `<span class="tag ${t[1]}">${esc(t[0])}</span>`).join('')}${pl && p.pid && p.tid ? `<span class="tag" data-faltas="${esc(p.pid)}|${esc(p.tid)}" hidden></span>` : ''}
     ${info.length ? `<small>${info.map(esc).join(' · ')}</small>` : ''}</div>
     <div class="x">${acts.map(a => `<button class="btn ghost small" data-act="${a[0]}" data-id="${p.id}" ${a[0] === 'norec' ? 'disabled' : ''}>${esc(a[1])}</button>`).join('')}</div></li>`;
 }
+
+// Contador de faltas del tratamiento en el detalle de una sesión (se completa al abrirla).
+const faltasCache = {};
+Undo.onBeforeCommit(async () => { Object.keys(faltasCache).forEach(k => delete faltasCache[k]); });
+async function fillFaltas(root) {
+  for (const el of (root || document).querySelectorAll('[data-faltas]:not([data-ok])')) {
+    el.dataset.ok = '1'; const k = el.dataset.faltas; const [pid, tid] = k.split('|');
+    try {
+      let c = faltasCache[k];
+      if (!c || Date.now() - c.at > 15000) { const r = await treatmentSessions(pid, tid); if (!r) continue; c = faltasCache[k] = { at: Date.now(), s: r.sum }; }
+      if (!el.isConnected) continue;
+      el.textContent = c.s.faltas ? `${c.s.faltas} ${c.s.faltas === 1 ? 'falta' : 'faltas'} en el tratamiento${c.s.faltasRec ? ' (' + c.s.faltasRec + ' recup.)' : ''}` : 'Sin faltas';
+      el.className = 'tag' + (c.s.faltas ? ' no' : ''); el.hidden = false;
+    } catch (e) { console.error(e); }
+  }
+}
+new MutationObserver(() => { const m = document.getElementById('modal'); if (m && m.querySelector('[data-faltas]:not([data-ok])')) fillFaltas(m); })
+  .observe(document.documentElement, { childList: true, subtree: true });
 
 function slotListHTML() {
   const list = slotData(); const cap = capAt(S.users[M.proId], M.h); const can = canEditAgenda(M.proId);
@@ -2096,7 +2247,7 @@ async function removePatient(proId, date, key, pid, whole) {
 /* ---- recuperos ---- */
 function startRecover(ent, key) {
   S.sel = null;
-  S.recover = { proId: M.proId, date: M.date, key, eid: ent.id, pid: ent.pid, tid: ent.tid, n: ent.n, name: pname(ent), phone: ent.phone || '', note: ent.note || '' };
+  S.recover = { proId: M.proId, date: M.date, key, eid: ent.id, pid: ent.pid, tid: ent.tid, n: ent.n, f: ent.f, name: pname(ent), phone: ent.phone || '', note: ent.note || '' };
   closeModal(); renderRecoverBar(); toast('Elegí en la agenda el turno donde se recupera la sesión.');
 }
 function renderRecoverBar() {
@@ -2109,7 +2260,7 @@ function renderRecoverBar() {
   const r = S.recover;
   if (!r) { b.innerHTML = ''; return; }
   const pt = S.patients[r.pid]; const pl = pt && pt.plans && pt.plans[r.tid];
-  b.innerHTML = `<div class="rbar"><span><b>Recuperando la sesión ${r.n || ''} de ${esc(r.name)}.</b> Tocá un turno libre de esta agenda${pl ? ` (recuperos usados: ${pl.recUsed || 0} de ${S.cfg.maxRec})` : ''}.</span><button class="btn ghost small" id="rcancel">Cancelar</button></div>`;
+  b.innerHTML = `<div class="rbar"><span><b>Recuperando ${r.f ? 'la falta ' + r.f : 'la sesión' + (r.n ? ' ' + r.n : '')} de ${esc(r.name)}.</b> Tocá un turno libre de esta agenda${pl ? ` (recuperos usados: ${pl.recUsed || 0} de ${S.cfg.maxRec})` : ''}.</span><button class="btn ghost small" id="rcancel">Cancelar</button></div>`;
   $('#rcancel').onclick = () => { S.recover = null; renderRecoverBar(); };
 }
 async function doRecover(date, h, d, m) {
@@ -2140,6 +2291,17 @@ async function doRecover(date, h, d, m) {
 }
 
 /* ---- reagendar: arrastrar o tocar el nuevo turno ---- */
+// Desde Pacientes → Sesiones: abre la agenda del profesional en la semana de la sesión, lista para tocar el turno nuevo.
+function moveFromSessions(pid, tid, date, key, eid) {
+  const pt = S.patients[pid]; const pl = pt && pt.plans && pt.plans[tid]; if (!pl) return toast('No se encontró el tratamiento.');
+  if (!canEditAgenda(pl.proId)) return toast('No tenés permiso sobre esa agenda.');
+  S.recover = null;
+  S.moving = { proId: pl.proId, date, key, eid, name: pt.name || 'paciente' };
+  if (isSec()) S.proId = pl.proId;
+  S.week = mondayKey(date); S.mobDay = parse(date).getDay();
+  goTab('agenda'); renderRecoverBar();
+  toast('Tocá el turno nuevo donde querés pasar la sesión del ' + labelDate(date) + '.');
+}
 function startMove(ent, key) {
   S.moving = { proId: M.proId, date: M.date, key, eid: ent.id, name: pname(ent) };
   closeModal(); renderRecoverBar(); toast('Tocá el turno nuevo donde querés pasarlo.');
@@ -2265,6 +2427,8 @@ function viewPatients() {
     if (sb) { const k = sb.dataset.sess; if (S.openSess[k]) delete S.openSess[k]; else S.openSess[k] = 1; return renderPatientList(); }
     const am = e.target.closest('[data-addmiss]');
     if (am) { const [pid, tid, n, prev] = am.dataset.addmiss.split('|'); missingModal(pid, tid, +n, prev); }
+    const sm = e.target.closest('[data-smove]');
+    if (sm) { const [pid, tid, date, key, eid] = sm.dataset.smove.split('|'); moveFromSessions(pid, tid, date, key, eid); }
   };
   $('#plist').onchange = async e => {
     const sel = e.target.closest('[data-bm]'); if (!sel) return;
@@ -2675,7 +2839,7 @@ const carryNames = o => Object.keys(o.carryMonths || {}).sort().map(ymMonthName)
 
 async function fetchEntries(proId, from, to) {
   const weeks = []; for (let d = mondayOf(parse(from)); fmt(d) <= to; d = addDays(d, 7)) weeks.push(fmt(d));
-  const docs = await Promise.all(weeks.map(wk => Store.getAgenda(wk + '_' + proId)));
+  const got = await Store.getAgendas(weeks.map(wk => wk + '_' + proId)); const docs = weeks.map(wk => got[wk + '_' + proId]);
   const byDate = {};
   docs.forEach(doc => { if (!doc || !doc.slots) return; Object.entries(doc.slots).forEach(([k, arr]) => {
     const date = k.split('_')[0]; if (date < from || date > to) return;
@@ -2689,39 +2853,45 @@ async function treatmentSessions(pid, tid) {
   const pt = S.patients[pid] || await Store.getPatient(pid); const pl = pt && pt.plans && pt.plans[tid];
   if (!pl) return null;
   const today = todayStr();
-  const from = pl.start || fmt(atBA(pl.created || Date.now()));
-  let to = [pl.lastDate || '', today, pl.until ? fmt(addDays(parse(pl.until), -1)) : ''].sort().pop();
-  if (to < from) to = from;
-  const byDate = await fetchEntries(pl.proId, from, to);
+  const ids = planWeeks(pl).map(wk => wk + '_' + pl.proId); const docs = await Store.getAgendas(ids);
   const list = [];
-  Object.entries(byDate).forEach(([date, arr]) => arr.forEach(p => { if (p.tid === tid) { const k = p._k.split('_'); list.push({ date, h: +k[1], m: k[2] != null ? +k[2] : null, p }); } }));
-  list.sort((a, b) => a.date.localeCompare(b.date) || a.h - b.h || (a.m || 0) - (b.m || 0));
-  const have = new Set(list.filter(x => !x.p.rec && x.p.n != null).map(x => x.p.n));
-  const missing = []; for (let n = 1; n <= (pl.total || 0); n++) if (!have.has(n)) missing.push(n);
-  return { pt, pl, list, missing, today };
+  ids.forEach(id => { const doc = docs[id]; if (!doc || !doc.slots) return;
+    Object.entries(doc.slots).forEach(([k, arr]) => (arr || []).forEach(p => { if (p.pid === pid && p.tid === tid) { const q = k.split('_'); list.push({ date: q[0], h: +q[1], m: q[2] != null ? +q[2] : null, p: Object.assign({ _k: k }, p) }); } })); });
+  // La numeración se calcula acá por fecha, así se ve bien aunque la agenda todavía tenga la numeración vieja.
+  const sum = numberSessions(list);
+  const stale = list.some(x => (x.p.n || null) !== x.want.n || (x.p.f || null) !== x.want.f || !x.p.nv);
+  if (stale && canEditAgenda(pl.proId)) Renum.plan(pid, tid, true).catch(e => console.error('renumerar', e));
+  // Sin agendar: lo que falta para llegar al total contando cada sesión original una vez (los recuperos reemplazan a su falta).
+  const missing = Math.max(0, (pl.total || 0) - list.filter(x => !x.p.rec).length);
+  return { pt, pl, list, sum, missing, today };
 }
 async function fillSessBox(el) {
   const [pid, tid] = el.dataset.sb.split('|');
   try {
     const r = await treatmentSessions(pid, tid);
     if (!r || !el.isConnected) return;
-    const { pl, list, missing, today } = r; const med = isMed(S.users[pl.proId]); const can = canEditAgenda(pl.proId);
-    const rows = list.map(x => ({ n: x.p.rec ? null : x.p.n, html: sessRowHTML(x, today, med) }));
-    // Cada sesión que falta se ubica antes de la primera agendada con número mayor.
-    missing.slice().reverse().forEach(n => {
-      const i = rows.findIndex(q => q.n != null && q.n > n); const prev = list.filter(x => !x.p.rec && x.p.n != null && x.p.n < n).pop();
-      const html = `<div class="sesrow miss"><span class="sn">Sesión ${n}</span><span class="sd">Sin agendar</span>${can ? `<button type="button" class="btn small" data-addmiss="${esc(pid)}|${esc(tid)}|${n}|${esc(prev ? prev.date : '')}">Agendar esta sesión</button>` : ''}</div>`;
-      rows.splice(i < 0 ? rows.length : i, 0, { n, html });
-    });
-    el.innerHTML = `<div class="sesh"><b>Sesiones del tratamiento</b><small>${list.filter(x => !x.p.rec).length} agendadas de ${pl.total}${missing.length ? ` · faltan ${missing.length} en el esquema` : ''}</small></div>`
-      + (rows.length ? rows.map(q => q.html).join('') : '<p class="hint">Este tratamiento no tiene sesiones agendadas.</p>');
+    const { pl, list, sum, missing, today } = r; const med = isMed(S.users[pl.proId]); const can = canEditAgenda(pl.proId);
+    const rows = list.map(x => sessRowHTML(x, today, med, can, pid, tid));
+    const last = list.length ? list[list.length - 1].date : '';
+    for (let i = 1; i <= missing; i++) {
+      const n = sum.done + i;
+      rows.push(`<div class="sesrow miss"><span class="sn">Sesión ${n}</span><span class="sd">Sin agendar</span>${can ? `<button type="button" class="btn small" data-addmiss="${esc(pid)}|${esc(tid)}|${n}|${esc(last)}">Agendar esta sesión</button>` : ''}</div>`);
+    }
+    const parts = [`${sum.done} ${sum.done === 1 ? 'sesión' : 'sesiones'} de ${pl.total} (hechas y agendadas)`,
+      `${sum.faltas} ${sum.faltas === 1 ? 'falta' : 'faltas'}${sum.faltasRec ? ` (${sum.faltasRec} ${sum.faltasRec === 1 ? 'recuperada' : 'recuperadas'})` : ''}`];
+    if (sum.cancel) parts.push(`${sum.cancel} ${sum.cancel === 1 ? 'cancelada' : 'canceladas'}`);
+    if (missing) parts.push(`faltan ${missing} sin agendar`);
+    el.innerHTML = `<div class="sesh"><b>Sesiones del tratamiento</b><small>${parts.join(' · ')}</small></div>`
+      + `<p class="hint" style="margin:4px 0 8px">El número de sesión sigue el orden de las fechas: si una sesión se reagenda, todas se renumeran solas. Las faltas no ocupan número y se cuentan aparte; las canceladas tampoco cuentan.</p>`
+      + (rows.length ? rows.join('') : '<p class="hint">Este tratamiento no tiene sesiones agendadas.</p>');
   } catch (er) { console.error(er); if (el.isConnected) el.innerHTML = '<p class="hint">No se pudieron cargar las sesiones.</p>'; }
 }
-function sessRowHTML(x, today, med) {
-  const p = x.p; const st = p.status || 'prog';
+function sessRowHTML(x, today, med, can, pid, tid) {
+  const p = x.p; const st = p.status || 'prog'; const w = x.want || { n: p.n, f: p.f };
   const when = x.date < today ? 'Pasada' : x.date === today ? 'Hoy' : 'Futura';
-  const lab = p.rec ? 'Recupero' + (p.n ? ' (sesión ' + p.n + ')' : '') : 'Sesión ' + (p.n || '·');
-  return `<div class="sesrow ${x.date === today ? 'today' : x.date < today ? 'past' : 'fut'}"><span class="sn">${esc(lab)}</span><span class="sd">${esc(labelDate(x.date))} · ${med ? tm(x.h, x.m) : hh(x.h)}</span><span class="badge ${st === 'asist' ? 'sec' : st === 'falto' || st === 'cancel' ? 'med' : ''}">${esc(SESS_ST[st] || st)}</span><small>${when}</small></div>`;
+  const lab = w.n ? (p.rec ? 'Recupero · sesión ' : 'Sesión ') + w.n : w.f ? 'Falta ' + w.f : st === 'cancel' ? 'Cancelada' : 'Sesión ·';
+  const mv = can && (st === 'prog' || st === 'cancel') ? `<button type="button" class="btn ghost small" data-smove="${esc(pid)}|${esc(tid)}|${esc(x.date)}|${esc(p._k)}|${esc(p.id)}">Reagendar</button>` : '';
+  return `<div class="sesrow ${x.date === today ? 'today' : x.date < today ? 'past' : 'fut'}${w.n ? '' : ' nonum'}"><span class="sn">${esc(lab)}</span><span class="sd">${esc(labelDate(x.date))} · ${med ? tm(x.h, x.m) : hh(x.h)}</span><span class="badge ${st === 'asist' ? 'sec' : st === 'falto' || st === 'cancel' ? 'med' : ''}">${esc(SESS_ST[st] || st)}</span><small>${when}</small>${mv}</div>`;
 }
 // Agenda una sola sesión que quedó sin lugar en el esquema (por ejemplo, una borrada por error), con su número original.
 async function addMissingSession({ pid, tid, n, date, h, m, status }) {
@@ -2757,7 +2927,7 @@ function missingModal(pid, tid, n, prevDate) {
         <label class="fld"><span>Hora</span><select name="h">${hourOpts(S.cfg.open, S.cfg.close - 1, h0)}</select></label></div>
       ${med ? `<label class="fld"><span>Minuto</span><select name="m">${mins.map(x => `<option value="${x}"${x === (slot.m || 0) ? ' selected' : ''}>${pad(x)}</option>`).join('')}</select></label>` : ''}
       <label class="fld"><span>Estado</span><select name="st"><option value="prog">Pendiente</option><option value="asist">Asistió</option><option value="falto">Faltó</option></select></label>
-      <p class="hint">Se agenda solo esta sesión, con el número ${n} del tratamiento. El resto del esquema no se toca.</p>
+      <p class="hint">Se agenda solo esta sesión. Su número sale de la fecha que elijas (las sesiones se numeran por orden de fecha); el resto del esquema no se toca.</p>
       <p class="err" id="ferr"></p><button class="btn" type="submit">Agendar sesión ${n}</button>
     </form>`);
   const f = $('#mf'); const st = f.elements.st; if (date < today) st.value = 'asist';
@@ -2929,7 +3099,7 @@ function patDetailHTML(o) {
   const head = pt ? tids.map(t => ({ t, pl: pt.plans && pt.plans[t] })).filter(x => x.pl).map(({ t, pl }) => `<div class="plhead"><p class="hint" style="margin:0 0 6px">Tratamiento: ${esc(pl.dx || 'sin diagnóstico')}${planTypeText(pl) ? ' (' + esc(planTypeText(pl)) + ')' : ''}. Sesiones agendadas ${pl.placed || 0} de ${pl.total}. Recuperos usados ${pl.recUsed || 0} de ${S.cfg.maxRec}.</p>
     <label class="bmsel"><span>Se factura en</span><select data-bm="${esc(o.pid)}|${esc(t)}" ${canEditPatient(pt) ? '' : 'disabled'}>${billMonthOptionsHTML(pl, ym)}</select></label></div>`).join('') : '';
   return `<div class="pdetail">${head}<ul class="dl">${items.map(it => { const i = info(it.p); const pl = planOfIt(it);
-    return `<li><span class="dt">${esc(when(it))}</span><span class="st ${i.cls}">${esc(i.txt)}</span>${it.p.n ? `<span class="ex">Sesión ${it.p.n}${pl ? '/' + pl.total : ''}</span>` : ''}${it.prev ? '<span class="ex">del mes anterior, se factura este mes</span>' : ''}${i.ex.map(x => `<span class="ex">${esc(x)}</span>`).join('')}</li>`; }).join('')}</ul></div>`;
+    return `<li><span class="dt">${esc(when(it))}</span><span class="st ${i.cls}">${esc(i.txt)}</span>${it.p.n || (it.p.nv && it.p.f) ? `<span class="ex">${esc(sesLabel(it.p, pl))}</span>` : ''}${it.prev ? '<span class="ex">del mes anterior, se factura este mes</span>' : ''}${i.ex.map(x => `<span class="ex">${esc(x)}</span>`).join('')}</li>`; }).join('')}</ul></div>`;
 }
 
 function monthCompute() {
