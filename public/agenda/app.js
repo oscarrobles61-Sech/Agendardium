@@ -1518,7 +1518,7 @@ function openSlot(date, h, d, m, eid) {
   // Tipo elegido para un tratamiento nuevo: { type, spec }.
   const chosenType = () => { const [type, spec] = (f.stype.value || 'rehabilitacion|').split('|'); return { type, spec }; };
   const isTraining = () => !M.tid && chosenType().type === 'entrenamiento';
-  const maxCount = () => chosenType().type === 'practica' ? 999 : 60;
+  const maxCount = () => typeNow() === 'practica' ? 999 : 60;
   // Aviso de ausencia larga del profesional: se recalcula en vivo, sin bloquear el formulario.
   let absTok = 0, absTmr = null; M.abs = null;
   const showAbs = a => {
@@ -1564,6 +1564,12 @@ function openSlot(date, h, d, m, eid) {
         + `Se cargan las sesiones de un mes: del ${labelDate(from)} al ${labelDate(fmt(addDays(parse(until), -1)))} (${n2} ${n2 === 1 ? 'sesión' : 'sesiones'}, sin contar turnos completos).`;
       return;
     }
+    updatePrev1(n);
+    const xt = extraText(M.tid && M.pid && S.patients[M.pid] && S.patients[M.pid].plans[M.tid], n);
+    if (xt) out.textContent += ' ' + xt;
+  };
+  const updatePrev1 = n => {
+    const out = $('#prev'); const ds = chosenDays(); const from = fromDate();
     if (n === 1 && !M.tid) { out.textContent = `Se agenda 1 ${med ? 'consulta' : 'sesión'} el ${labelDate(from)} a las ${fmtH(parse(from).getDay())}.`; return; }
     let first = null, last = from, c = 0;
     for (const x of candidates(from, ds, weeksFor(n, ds))) { c++; if (!first) first = x.date; last = x.date; if (c >= n) break; }
@@ -1583,13 +1589,13 @@ function openSlot(date, h, d, m, eid) {
     box.querySelectorAll('[data-for]').forEach(x => { x.hidden = x.dataset.for !== type; });
     // Entrenamiento: la cantidad sale de la frecuencia y del mes; práctica diferenciada: sin tope.
     $('#countFld').hidden = isTraining();
-    if (!pl) f.count.max = maxCount();
+    f.count.max = maxCount();
   };
   const applyPlanSel = () => {
     const sel = af.querySelector('[name=planSel]');
     if (sel && sel.value !== 'new') {
       const pl = S.patients[M.pid].plans[sel.value]; M.tid = sel.value;
-      f.dx.value = pl.dx || ''; f.count.max = pl.total - pl.placed; f.count.value = pl.total - pl.placed;
+      f.dx.value = pl.dx || ''; f.count.max = maxCount(); f.count.value = Math.max(1, pl.total - pl.placed); // se pueden agendar más que las que quedan: el tratamiento se amplía
       const pd = planDays(pl);
       M.hours = {}; pd.forEach(x => { M.hours[x] = patHour(pl, x, { h, m }, med); });
       const ds = pd.length ? pd : [d];
@@ -1677,13 +1683,14 @@ function openSlot(date, h, d, m, eid) {
     const training = isTraining(), freq = type === 'entrenamiento' ? f.freq.value : null, practice = type === 'practica' ? practiceKey(spec) : null;
     if (training && freq !== 'libre' && chosen.length !== +freq) return toast(`Entrenamiento ${TRAINING_FREQ[freq]}: elegí ${freq} ${freq === '1' ? 'día' : 'días'} de la semana.`);
     const pact = !!(f.pact && f.pact.checked);
-    let abs = null;
-    if (!only && !training && count > 1) { try { abs = await absenceCheck(M.proId, startDate, M.h, chosen, count); } catch (er) { abs = null; } }
+    let abs = null; let reader = agendaReader(M.proId);
+    if (!only && !training && count > 1) { try { abs = await absenceCheck(M.proId, startDate, M.h, chosen, count, reader); } catch (er) { abs = null; } }
     if (abs && !pact && !(await confirmBox(absenceText(abs, pro, count) + ' ¿Agendar igual?', 'Igual agendar', 'Volver', 'Pausa de más de una semana', true))) return;
+    if (abs && !pact) reader = agendaReader(M.proId); // después de una pregunta se vuelve a leer la agenda (otra persona pudo agendar en el medio)
     const first = !only && ingOn() ? { date: M.date, d, h: M.h, m: med ? M.m : null } : null;
     const btn = af.querySelector('button[type=submit]'); btn.disabled = true;
     try {
-      const args = { pause: abs ? { from: abs.from, to: abs.to, days: abs.span, pact, by: S.me, at: Date.now() } : null, proId: M.proId, startDate: first ? contFrom() : startDate, first, h: M.h, m: M.m, hours, sob: !!(so && so.checked), days: chosen, count, pid: M.pid, tid: M.tid,
+      const args = { reader, pause: abs ? { from: abs.from, to: abs.to, days: abs.span, pact, by: S.me, at: Date.now() } : null, proId: M.proId, startDate: first ? contFrom() : startDate, first, h: M.h, m: M.m, hours, sob: !!(so && so.checked), days: chosen, count, pid: M.pid, tid: M.tid,
         name, dni: f.dni.value.trim(), phone: f.phone.value.trim(), insurance: f.insurance.value.trim(), affiliate: f.affiliate.value.trim(), dx: f.dx.value.trim(), note: f.note.value.trim(), type, spec, freq, practice, until: training ? monthAfter(startDate) : null, firstOnly: only };
       // Turnos con el cupo completo: se avisa y se pregunta si van como sobreturno o se saltean.
       const pv = await addSessions(Object.assign({}, args, { dry: true }));
@@ -1691,7 +1698,7 @@ function openSlot(date, h, d, m, eid) {
         const c = await choiceBox(`${pv.full.length === 1 ? 'Esta fecha tiene' : 'Estas fechas tienen'} el cupo completo: ${datesList(pv.full)}. ${FULL_Q}`, 'Cupo completo',
           fullOpts('Agendar como sobreturno', 'Saltear esas fechas', 'Volver'));
         if (!c) { btn.disabled = false; return; }
-        args.sobFull = c === 'sob';
+        args.sobFull = c === 'sob'; args.reader = agendaReader(M.proId);
       }
       const r = await addSessions(args);
       if (!r.ok) toast('No se pudo agendar: los turnos están completos, fuera del horario o en días cerrados.');
@@ -1709,14 +1716,20 @@ function openSlot(date, h, d, m, eid) {
    Si al agendar las sesiones quedan a los dos lados de una ausencia de más de 7 días, se avisa (no se bloquea). */
 const ABS_MAX_DAYS = 7;
 const isProAbsence = b => !!b && !/^(Cierre del centro|Feriado)/i.test(b.reason || '');
-async function absenceCheck(proId, startDate, h, days, count) {
+// Semanas de agenda de un profesional leídas una sola vez por acción: el aviso de ausencia, la simulación (cupo completo)
+// y el alta comparten la misma lectura, y las semanas que se van a usar se piden todas juntas en vez de una por una.
+// Quien la usa para escribir no debe tocar el objeto devuelto salvo para guardarlo (la simulación trabaja sobre una copia).
+function agendaReader(proId) {
+  const m = new Map();
+  const get = wk => { if (!m.has(wk)) { const p = Store.getAgenda(wk + '_' + proId); p.catch(() => {}); m.set(wk, p); } return m.get(wk); };
+  get.prefetch = (from, weeks) => { let x = parse(mondayKey(from)); for (let i = 0; i < weeks; i++) { get(fmt(x)); x = addDays(x, 7); } };
+  return get;
+}
+async function absenceCheck(proId, startDate, h, days, count, reader) {
   const pro = S.users[proId]; if (!pro || count < 2 || !days.length) return null;
-  const docs = {};
-  const docFor = async date => {
-    const wk = mondayKey(date);
-    if (!(wk in docs)) { try { docs[wk] = await Store.getAgenda(wk + '_' + proId); } catch (e) { docs[wk] = null; } }
-    return docs[wk];
-  };
+  const rd = reader || agendaReader(proId);
+  rd.prefetch(startDate, Math.min(12, Math.ceil(count / days.length) + 1));
+  const docFor = async date => { try { return await rd(mondayKey(date)); } catch (e) { return null; } };
   const absAt = async date => { const b = blockAt(await docFor(date), date, h); return isProAbsence(b) ? b : null; };
   // Mismo recorrido que al agendar (sin mirar el cupo): qué sesiones caen antes y después de cada ausencia.
   const placed = [], hits = [];
@@ -1767,6 +1780,21 @@ function absenceText(a, pro, count) {
 }
 
 /* ---- alta de sesiones según cantidad y días ---- */
+// Al continuar un tratamiento se pueden agendar más sesiones que las que le quedan: el total se amplía
+// (hasta 200, el mismo tope que "Sesiones totales" en la ficha; sin tope en práctica diferenciada).
+// El pase de entrenamiento no se amplía: su cantidad sale del mes.
+const PLAN_MAX = 200;
+const planRoom = pl => {
+  const left = pl.total - (pl.placed || 0);
+  if (pl.until) return left;
+  return Math.max(left, pl.type === 'practica' ? Infinity : PLAN_MAX - (pl.placed || 0));
+};
+const extraText = (pl, n) => {
+  if (!pl || pl.until) return '';
+  const left = Math.max(0, pl.total - (pl.placed || 0)), n2 = Math.min(n, planRoom(pl));
+  if (n2 <= left) return '';
+  return `El tratamiento pasa de ${pl.total} a ${(pl.placed || 0) + n2} sesiones${n2 < n ? ` (tope ${PLAN_MAX})` : ''}.`;
+};
 async function addSessions(o) {
   if (!canEditAgenda(o.proId)) throw new Error('permiso');
   const pro = S.users[o.proId]; const med = isMed(pro); const cap = S.cfg.cap; const now = Date.now();
@@ -1783,7 +1811,7 @@ async function addSessions(o) {
   // Continuación (de un tratamiento existente o uno nuevo que sigue a otro): se buscan los días del esquema desde la fecha
   // de inicio, aunque sea una sola sesión, en vez de tomar esa fecha tal cual (que podría ser un sábado o un feriado).
   const cont = !!pl || !!o.cont;
-  if (pl) { count = Math.min(count, pl.total - pl.placed); if (count <= 0) return { ok: 0, skipped: 0 }; if (o.dx) pl.dx = o.dx; }
+  if (pl) { count = Math.min(count, planRoom(pl)); if (count <= 0) return { ok: 0, skipped: 0 }; if (o.dx) pl.dx = o.dx; }
   else { tid = 't' + uid(); pl = pt.plans[tid] = { proId: o.proId, total: count, placed: 0, recUsed: 0, dx: o.dx || '', status: 'activo', type: o.type || 'rehabilitacion', ...(o.spec ? { spec: o.spec } : {}), ...(o.freq ? { freq: o.freq } : {}), ...(o.practice ? { practice: o.practice } : {}), ...(o.until ? { until: o.until } : {}), ...(o.cont ? { cont: o.cont } : {}), start: o.first ? o.first.date : o.startDate, created: now, pat: newPat }; }
   const fresh = !o.tid;
   const monthDates = () => [...candidates(o.startDate, o.days, 6)].filter(x => x.date < pl.until);
@@ -1801,14 +1829,19 @@ async function addSessions(o) {
     cands = [{ d: o.first.d, date: o.first.date, hr: { h: o.first.h, m: o.first.m }, ing: true }, ...candidates(o.startDate, o.days, weeksFor(count, o.days))];
   } else cands = count === 1 && !cont ? [{ d: parse(o.startDate).getDay(), date: o.startDate }] : candidates(o.startDate, o.days, weeksFor(count, o.days));
   let ok = 0, skipped = 0, n = pl.placed, lastPlaced = '', firstPlaced = '', ingSkip = false; const full = [];
-  let curWk = null, curDoc = null, curId = null, changed = false;
-  // o.dry: solo calcula (fechas con cupo completo, primera y última) sin guardar nada.
-  const flush = async () => { if (!o.dry && curDoc && changed) await Store.setAgenda(curId, curDoc); changed = false; };
+  // o.dry: solo calcula (fechas con cupo completo, primera y última) sin guardar nada, sobre una copia de cada semana.
+  // Las semanas se leen con o.reader (compartido con la simulación y el aviso de ausencia) y se guardan todas juntas al final.
+  const rd = o.reader || agendaReader(o.proId);
+  if (!o.firstOnly) rd.prefetch(o.first ? o.first.date : o.startDate, pl.until ? 6 : Math.min(12, Math.ceil(count / Math.max(1, o.days.length)) + (count > 1 ? 1 : 0)));
+  const wdocs = new Map(), dirty = new Set();
+  const weekDoc = async wk => {
+    if (!wdocs.has(wk)) { const raw = await rd(wk); const doc = (o.dry ? clone(raw) : raw) || { week: wk, proId: o.proId, slots: {} }; doc.slots = doc.slots || {}; wdocs.set(wk, doc); }
+    return wdocs.get(wk);
+  };
   for (const c of cands) {
     const { d, date } = c;
     if (ok >= count) break;
-    const wk = mondayKey(date);
-    if (wk !== curWk) { await flush(); curWk = wk; curId = wk + '_' + o.proId; curDoc = (await Store.getAgenda(curId)) || { week: wk, proId: o.proId, slots: {} }; curDoc.slots = curDoc.slots || {}; }
+    const wk = mondayKey(date); const curDoc = await weekDoc(wk);
     const hr = c.hr || hourOf(d); const key = slotKey(date, hr.h, med ? hr.m : null); const arr = curDoc.slots[key] || [];
     const occ = arr.filter(occupies); const reg = occ.filter(p => !p.sob).length, sobN = occ.length - reg;
     let fits = med ? (o.sob ? sobN < S.cfg.sobre : reg < 1) : occ.length < capAt(pro, hr.h); let asSob = med && o.sob;
@@ -1819,10 +1852,12 @@ async function addSessions(o) {
     n++;
     const entry = { id: uid(), name: o.name, phone: o.phone, note: o.note, pid, tid, n, series: tid, status: 'prog', by: S.me };
     if (asSob) entry.sob = true;
-    arr.push(entry); curDoc.slots[key] = arr; ok++; changed = true; if (date > lastPlaced) lastPlaced = date; if (!firstPlaced || date < firstPlaced) firstPlaced = date;
+    arr.push(entry); curDoc.slots[key] = arr; ok++; dirty.add(wk); if (date > lastPlaced) lastPlaced = date; if (!firstPlaced || date < firstPlaced) firstPlaced = date;
   }
-  await flush();
+  if (!o.dry) await Promise.all([...dirty].map(wk => Store.setAgenda(wk + '_' + o.proId, wdocs.get(wk))));
   if (o.dry) return { ok, skipped, pid, first: firstPlaced, last: lastPlaced, ingSkip, full };
+  // Se pidieron más sesiones que las que quedaban: el tratamiento se amplía hasta cubrirlas.
+  if (!fresh && !pl.until && !o.firstOnly && ok > 0 && pl.placed + count > pl.total) pl.total = pl.placed + count;
   if (pl.until && !fresh && !o.firstOnly) pl.total = (pl.placed || 0) + ok; // restantes del pase: lo que entró
   if (pl.until && fresh && !o.firstOnly) pl.total = ok; // el pase del mes queda con las sesiones que se pudieron cargar
   if (ok > 0 && o.pause) { pl.pauses = (pl.pauses || []).filter(x => x.from !== o.pause.from); pl.pauses.push(o.pause); }
@@ -1859,7 +1894,7 @@ async function seriesModal(kind, ent, ctx) {
     <p class="sub">${esc(pt.name)} · ${esc(planTypeText(pl) || pl.dx || 'Tratamiento')}${sameH ? ` · ${fmtH(pre[0])} h` : ''}</p>
     <form id="sf" autocomplete="off">
       ${training ? `<p class="hint" id="trh"></p>`
-        : `<label class="fld"><span>Cantidad de ${unit}</span><input type="number" name="count" min="1" max="${kind === 'rest' ? left : pl.type === 'practica' ? 999 : 60}" value="${kind === 'rest' ? left : pl.total}" inputmode="numeric" style="max-width:140px"></label>`}
+        : `<label class="fld"><span>Cantidad de ${unit}</span><input type="number" name="count" min="1" max="${pl.type === 'practica' ? 999 : 60}" value="${kind === 'rest' ? Math.max(1, left) : pl.total}" inputmode="numeric" style="max-width:140px"></label>`}
       <div class="fld"><span>Desde <small>(tocá para abrir el calendario)</small></span>
         <div class="dpick"><input type="date" name="from" value="${start}" required></div></div>
       <div class="fld"><span>Días de la semana ${patDays.length ? '<small>(los del tratamiento; podés cambiarlos)</small>' : ''}</span>
@@ -1887,6 +1922,7 @@ async function seriesModal(kind, ent, ctx) {
     if (!first) { out.textContent = 'No hay fechas disponibles con esos días.'; return; }
     out.textContent = n === 1 ? `Se agenda 1 ${med ? 'consulta' : 'sesión'} el ${labelDate(first)} (${dl}).`
       : `Se agendan ${n} ${unit} los ${dl}. La primera cae el ${labelDate(first)} y la última aprox. el ${labelDate(last)}.`;
+    if (kind === 'rest') { const xt = extraText(pl, n); if (xt) out.textContent += ' ' + xt; }
   };
   f.elements.from.addEventListener('click', () => { try { f.elements.from.showPicker && f.elements.from.showPicker(); } catch (er) {} });
   f.addEventListener('change', prev); f.addEventListener('input', e => { if (e.target.name === 'count') prev(); });
@@ -1908,11 +1944,12 @@ async function seriesModal(kind, ent, ctx) {
     const hours = Object.fromEntries(chosen.map(x => [x, hourOf(x)]));
     if (training && pl.freq && pl.freq !== 'libre' && chosen.length !== +pl.freq) return toast(`Entrenamiento ${TRAINING_FREQ[pl.freq]}: elegí ${pl.freq} ${pl.freq === '1' ? 'día' : 'días'} de la semana.`);
     const count = training ? 999 : Math.max(1, Math.min(+f.count.max, parseInt(f.count.value, 10) || 1));
-    let abs = null;
-    if (!training && count > 1) { try { abs = await absenceCheck(ctx.proId, start, ctx.h, chosen, count); } catch (er) { abs = null; } }
+    let abs = null; let reader = agendaReader(ctx.proId);
+    if (!training && count > 1) { try { abs = await absenceCheck(ctx.proId, start, ctx.h, chosen, count, reader); } catch (er) { abs = null; } }
     if (abs && !(await confirmBox(absenceText(abs, pro, count) + ' ¿Agendar igual?', 'Igual agendar', 'Volver', 'Pausa de más de una semana', true))) return;
+    if (abs) reader = agendaReader(ctx.proId);
     const btn = f.querySelector('button[type=submit]'); btn.disabled = true;
-    const common = { pause: abs ? { from: abs.from, to: abs.to, days: abs.span, pact: false, by: S.me, at: Date.now() } : null, proId: ctx.proId, startDate: start, h: ctx.h, m: ctx.m, hours, days: chosen, count, pid: ent.pid,
+    const common = { reader, pause: abs ? { from: abs.from, to: abs.to, days: abs.span, pact: false, by: S.me, at: Date.now() } : null, proId: ctx.proId, startDate: start, h: ctx.h, m: ctx.m, hours, days: chosen, count, pid: ent.pid,
       name: pt.name, dni: pt.dni, phone: pt.phone, insurance: pt.insurance, affiliate: pt.affiliate, note: '' };
     try {
       const r = kind === 'rest'
