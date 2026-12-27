@@ -77,7 +77,7 @@ const TRAINING_FREQ = ['1', '2', '3', 'libre'] as const;
 const PRACTICES = ['osteopatia', 'rpg', 'evaluacion_funcional', 'atm', 'nutricion', 'vestibular', 'piso_pelvico'] as const;
 const SESSION_STATUS = ['prog', 'asist', 'falto', 'rec-done', 'cancel'] as const;
 const PLAN_STATUS = ['activo', 'finalizado'] as const;
-const HOLIDAY_TYPES = ['nacional', 'provincial', 'festivo', 'nolab'] as const;
+const HOLIDAY_TYPES = ['nacional', 'provincial', 'festivo', 'nolab', 'cierre'] as const;
 
 const CONFIG: Field[] = [
   ['name', 'center_name', 'text'], ['open', 'open_hour', 'int'], ['close', 'close_hour', 'int'],
