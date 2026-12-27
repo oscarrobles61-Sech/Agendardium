@@ -1135,7 +1135,7 @@ function freeAt(id, h) {
   const mon = parse(S.week); let free = 0, used = 0, works1 = false;
   S.cfg.days.forEach(d => {
     const date = fmt(addDays(mon, ORDER.indexOf(d)));
-    if (!works(pro, d, h, filterTypes()) || isClosed(date) || blockAt(doc, date, h) || !capAt(pro, h)) return; works1 = true;
+    if (!works(pro, d, h, filterTypes()) || closedAt(date, h) || blockAt(doc, date, h) || !capAt(pro, h)) return; works1 = true;
     if (med) { for (let m = 0; m < 60; m += S.cfg.medMin) { const occ = (slots[slotKey(date, h, m)] || []).filter(p => occupies(p) && !p.sob).length; used += occ; free += occ ? 0 : 1; } }
     else { const occ = (slots[slotKey(date, h, null)] || []).filter(occupies).length; used += occ; free += Math.max(0, capAt(pro, h) - occ); }
   });
@@ -1351,7 +1351,7 @@ function renderGrid() {
   let html = title + `<div class="pscroll"><div class="psheet${S.fullWeek ? ' fullw' : ' one'}" style="--n:${days.length}"><div class="hcell">HORARIO</div>`;
   days.forEach(d => { const dt = addDays(mon, ORDER.indexOf(d));
     const hol = holidayOf(fmt(dt));
-    html += `<div class="hcell${hid(d)}${fmt(dt) === todayS ? ' today' : ''}">${DAYS[d].toUpperCase()}<span>${dt.getDate()}</span>${hol ? `<small class="hl" title="${esc(hol.name)}">${esc(HOL_TYPES[hol.type] || 'Feriado')}</small>` : ''}</div>`; });
+    html += `<div class="hcell${hid(d)}${fmt(dt) === todayS ? ' today' : ''}">${DAYS[d].toUpperCase()}<span>${dt.getDate()}</span>${hol ? `<small class="hl" title="${esc(hol.name)}${isPartial(hol) ? ' · cierra ' + esc(partialTxt(hol)) : ''}">${esc(isPartial(hol) ? 'Cierra ' + partialTxt(hol) : (HOL_TYPES[hol.type] || 'Feriado'))}</small>` : ''}</div>`; });
 
   const drafts = Drafts.all(); const draftAt = (date, h, m) => drafts[Drafts.key(S.proId, date, h, m)];
   const draftHTML = dr => `<span class="nm">${esc(dr.name || 'Sin nombre')}</span><span class="dtag">borrador</span>`;
@@ -1380,12 +1380,12 @@ function renderGrid() {
       const m = med ? r * step : null;
       days.forEach(d => {
         const date = dateOf(d); const arr = slots[slotKey(date, h, m)] || [];
-        const open = works(pro, d, h, ftypes) && !isClosed(date) && !blockAt(doc, date, h);
+        const open = works(pro, d, h, ftypes) && !closedAt(date, h) && !blockAt(doc, date, h);
         const base = `ln${r === 0 ? ' b0' : ''}${hid(d)}${med ? ' med' : ''}`;
         const data = `data-date="${date}" data-h="${h}" data-d="${d}"${med ? ` data-m="${m}"` : ''}`;
         if (!open && !arr.length) {
-          const bk = blockAt(doc, date, h); let lab = (r === 0 && (bk || (isClosed(date) && h === hours[0]))) ? (bk ? 'Cancelada: ' + (bk.reason || '') : holidayOf(date).name) : '';
-          const fx = ftypes && !bk && !isClosed(date) ? franjaAt(pro, d, h) : null; const nofr = !!fx && !franjaOk(fx, ftypes);
+          const bk = blockAt(doc, date, h); let lab = (r === 0 && (bk || (closedAt(date, h) && (h === hours[0] || !closedAt(date, h - 1))))) ? (bk ? 'Cancelada: ' + (bk.reason || '') : holidayOf(date).name + (isPartial(holidayOf(date)) ? ' · cerrado ' + partialTxt(holidayOf(date)) : '')) : '';
+          const fx = ftypes && !bk && !closedAt(date, h) ? franjaAt(pro, d, h) : null; const nofr = !!fx && !franjaOk(fx, ftypes);
           if (nofr && r === 0 && h === fx.from) lab = 'Solo ' + typesText(fx.types);
           html += `<div class="${base} off${nofr ? ' nofr' : ''}"${nofr ? ` title="Esta franja no admite ${esc(typesText(ftypes))}"` : ''}>${lab ? `<span class="cxl">${esc(lab)}</span>` : ''}</div>`; return;
         }
@@ -1967,7 +1967,7 @@ async function absenceCheck(proId, startDate, h, days, count, reader) {
     placed.push(date);
   }
   // Días que no cortan una ausencia: los que el profesional no atiende a esa hora y los feriados.
-  const passive = date => !works(pro, parse(date).getDay(), h) || isClosed(date);
+  const passive = date => !works(pro, parse(date).getDay(), h) || closedAt(date, h);
   const seen = new Set();
   for (const hit of hits) {
     if (!hit.before || hit.before >= placed.length || seen.has(hit.before)) continue;
@@ -2076,7 +2076,7 @@ async function addSessions(o) {
     const hr = c.hr || hourOf(d); const key = slotKey(date, hr.h, med ? hr.m : null); const arr = curDoc.slots[key] || [];
     const occ = arr.filter(occupies); const reg = occ.filter(p => !p.sob).length, sobN = occ.length - reg;
     let fits = med ? (o.sob ? sobN < S.cfg.sobre : reg < 1) : occ.length < capAt(pro, hr.h); let asSob = med && o.sob;
-    const shut = !works(pro, d, hr.h, pl.type) || isClosed(date) || blockAt(curDoc, date, hr.h) || (!med && capAt(pro, hr.h) === 0);
+    const shut = !works(pro, d, hr.h, pl.type) || closedAt(date, hr.h) || blockAt(curDoc, date, hr.h) || (!med && capAt(pro, hr.h) === 0);
     // Cupo completo: se anota para avisar; si se eligió sobreturno, entra como sobreturno (mientras queden sobreturnos).
     if (!shut && !fits && !(med && o.sob)) { full.push(date); if (o.sobFull && sobN < S.cfg.sobre) { fits = true; asSob = true; } }
     if (shut || !fits) { if (c.ing) ingSkip = true; else skipped++; continue; }
@@ -2275,7 +2275,7 @@ async function doRecover(date, h, d, m) {
     const dd = await get(mondayKey(date)); const arr = dd.slots[dest] || [];
     const occ = arr.filter(occupies);
     const fits = med ? occ.filter(p => !p.sob).length < 1 : occ.length < capAt(pro, h);
-    if (!works(pro, d, h) || isClosed(date) || blockAt(dd, date, h) || !fits) return toast('Ese turno no está disponible.');
+    if (!works(pro, d, h) || closedAt(date, h) || blockAt(dd, date, h) || !fits) return toast('Ese turno no está disponible.');
     if (date === r.date && dest === r.key) return toast('Elegí un turno distinto al original.');
     const pt = await Store.getPatient(r.pid); const pl = pt && pt.plans && pt.plans[r.tid];
     if (!pl) return toast('No se encontró el tratamiento del paciente.');
@@ -2328,7 +2328,7 @@ async function moveEntry(src, date, h, d, m) {
     const occ = arr.filter(occupies);
     let fits = true;
     if (occupies(ent) || ent.status === 'cancel') fits = med ? (ent.sob ? occ.filter(p => p.sob).length < S.cfg.sobre : occ.filter(p => !p.sob).length < 1) : occ.length < capAt(pro, h);
-    if (!works(pro, d, h) || isClosed(date) || blockAt(dd, date, h) || !fits) { toast('Ese turno no está disponible (completo, fuera de horario, feriado o agenda cancelada).'); return false; }
+    if (!works(pro, d, h) || closedAt(date, h) || blockAt(dd, date, h) || !fits) { toast('Ese turno no está disponible (completo, fuera de horario, feriado o agenda cancelada).'); return false; }
     if (ent.status === 'cancel') { ent.status = 'prog'; delete ent.cancelReason; delete ent.cancelGid; }
     arrS.splice(idx, 1);
     if (arrS.length) sd.slots[src.key] = arrS; else delete sd.slots[src.key];
@@ -2710,7 +2710,7 @@ async function repatternPlan(pid, tid, pat, from, apply, sob) {
       const d = dt.getDay(); const slot = pat[d]; if (!slot) continue;
       const date = fmt(dt);
       if (plan.until && date >= plan.until) { cursor = 1e9; break; }        // entrenamiento: no se pasa del mes del pase
-      if (isClosed(date)) { res.closed++; continue; }
+      if (closedAt(date, slot.h)) { res.closed++; continue; }
       const wk = mondayKey(date); const doc = await getDoc(wk);
       if (blockAt(doc, date, slot.h)) { res.lic++; continue; }
       if (!works(pro, d, slot.h, plan.type) || (!med && capAt(pro, slot.h) === 0)) { res.off++; continue; }
@@ -2904,7 +2904,7 @@ async function addMissingSession({ pid, tid, n, date, h, m, status }) {
   const key = slotKey(date, h, med ? m : null); const arr = doc.slots[key] || [];
   const occ = arr.filter(occupies);
   const fits = med ? occ.filter(p => !p.sob).length < 1 : occ.length < capAt(pro, h);
-  if (!works(pro, d, h) || isClosed(date) || blockAt(doc, date, h) || !fits) return { ok: false, why: 'Ese turno no está disponible (completo, fuera de horario, feriado o agenda cancelada).' };
+  if (!works(pro, d, h) || closedAt(date, h) || blockAt(doc, date, h) || !fits) return { ok: false, why: 'Ese turno no está disponible (completo, fuera de horario, feriado o agenda cancelada).' };
   arr.push({ id: uid(), name: pt.name, phone: pt.phone || '', note: '', pid, tid, n, series: tid, status: status || 'prog', by: S.me });
   doc.slots[key] = arr; await Store.setAgenda(id, doc);
   pl.placed = (pl.placed || 0) + 1; if (date > (pl.lastDate || '')) pl.lastDate = date; pt.updated = Date.now();
@@ -3348,7 +3348,7 @@ async function renderBackups() {
 }
 
 /* ================= feriados, días no laborables y cancelación de agenda ================= */
-const HOL_TYPES = { nacional: 'Feriado nacional', provincial: 'Feriado provincial', festivo: 'Día festivo', nolab: 'Día no laborable' };
+const HOL_TYPES = { nacional: 'Feriado nacional', provincial: 'Feriado provincial', festivo: 'Día festivo', nolab: 'Día no laborable', cierre: 'Cierre del centro' };
 // Días no laborables con fines turísticos (los fija el Gobierno cada año; no se pueden calcular)
 const TURIST = { 2025: ['05-02', '08-15', '11-21'], 2026: ['03-23', '07-10', '12-07'] };
 const HOLCACHE = {};
@@ -3386,7 +3386,12 @@ function holidayOf(date) {
   if (c.holAuto !== false) { const a = autoHolidays(+date.slice(0, 4))[date]; if (a) return Object.assign({}, a, { closed: a.type === 'nolab' ? c.nolabClose !== false : true }); }
   return null;
 }
-const isClosed = date => { const h = holidayOf(date); return !!h && h.closed !== false; };
+// Cierre parcial: la fecha guarda h1/h2 (horas) y solo esa franja queda cerrada
+const isPartial = h => !!h && h.closed !== false && h.h1 != null && h.h2 != null && (h.h1 > S.cfg.open || h.h2 < S.cfg.close);
+const isClosed = date => { const h = holidayOf(date); return !!h && h.closed !== false && !isPartial(h); };       // cerrado todo el día
+const closedAt = (date, hr) => { const h = holidayOf(date); return !!h && h.closed !== false && (!isPartial(h) || (hr >= h.h1 && hr < h.h2)); };
+const closesSome = date => { const h = holidayOf(date); return !!h && h.closed !== false; };                         // cierra todo o parte del día
+const partialTxt = h => h.h2 >= S.cfg.close ? `desde las ${hh(h.h1)}` : h.h1 <= S.cfg.open ? `hasta las ${hh(h.h2)}` : `de ${hh(h.h1)} a ${hh(h.h2)}`;
 const blockAt = (doc, date, h) => ((doc && doc.blocks) || []).find(b => b.date === date && h >= b.from && h < b.to) || null;
 
 async function saveCfgPatch(patch) {
@@ -3396,15 +3401,15 @@ async function saveCfgPatch(patch) {
 function holList(y) {
   const c = S.cfg; const out = {};
   if (c.holAuto !== false) Object.entries(autoHolidays(y)).forEach(([d, h]) => { out[d] = { date: d, name: h.name, type: h.type, closed: h.type === 'nolab' ? c.nolabClose !== false : true, src: 'auto' }; });
-  Object.entries(c.holYearly || {}).forEach(([md, h]) => { if (y >= (h.from || 0)) { const d = y + '-' + md; out[d] = { date: d, name: h.name, type: h.type, closed: h.closed !== false, src: 'anual', md }; } });
+  Object.entries(c.holYearly || {}).forEach(([md, h]) => { if (y >= (h.from || 0)) { const d = y + '-' + md; out[d] = { date: d, name: h.name, type: h.type, closed: h.closed !== false, h1: h.h1, h2: h.h2, src: 'anual', md }; } });
   Object.entries(c.holidays || {}).forEach(([d, h]) => {
     if (!d.startsWith(y + '-')) return;
     if (h.removed) out[d] = Object.assign({}, out[d] || { date: d, name: 'Fecha desactivada', type: 'nacional', closed: true }, { src: 'off' });
-    else out[d] = { date: d, name: h.name, type: h.type, closed: h.closed !== false, src: 'manual' };
+    else out[d] = { date: d, name: h.name, type: h.type, closed: h.closed !== false, h1: h.h1, h2: h.h2, src: 'manual' };
   });
   return Object.values(out).sort((a, b) => a.date.localeCompare(b.date));
 }
-function upcomingClosed() { const r = []; for (let i = 0; i <= 150; i++) { const d = fmt(addDays(nowBA(), i)); if (isClosed(d)) r.push(d); } return r; }
+function upcomingClosed() { const r = []; for (let i = 0; i <= 150; i++) { const d = fmt(addDays(nowBA(), i)); if (closesSome(d)) r.push(d); } return r; }
 const SRC_TXT = { auto: 'Automático', manual: 'Manual', anual: 'Se repite cada año', off: 'Desactivado' };
 
 function renderHolidays() {
@@ -3423,11 +3428,14 @@ function renderHolidays() {
       <div class="row2"><label class="fld"><span>Fecha</span><input type="date" name="date" required value="${ed ? esc(ed.date) : ''}"></label>
         <label class="fld"><span>Tipo</span><select name="type">${Object.entries(HOL_TYPES).map(([k, v]) => `<option value="${k}"${ed && ed.type === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label></div>
       <label class="fld"><span>Nombre</span><input type="text" name="name" required maxlength="80" placeholder="Ej.: Día de la Virgen del Valle" value="${ed ? esc(ed.name) : ''}"></label>
-      <label class="chk-line"><input type="checkbox" name="closed" ${!ed || ed.closed ? 'checked' : ''}><span>El centro cierra ese día</span></label>
+      <label class="fld"><span>Ese día el centro</span><select name="mode" style="max-width:260px"><option value="all"${!ed || (ed.closed && !isPartial(ed)) ? ' selected' : ''}>Cierra todo el día</option><option value="part"${ed && isPartial(ed) ? ' selected' : ''}>Cierra algunas horas</option><option value="open"${ed && !ed.closed ? ' selected' : ''}>Atiende igual</option></select></label>
+      <div class="row2" id="hol-hrs"${ed && isPartial(ed) ? '' : ' hidden'}><label class="fld"><span>Cierra desde</span><select name="h1">${hourOpts(S.cfg.open, S.cfg.close - 1, ed && isPartial(ed) ? ed.h1 : Math.min(13, S.cfg.close - 1))}</select></label>
+        <label class="fld"><span>Hasta</span><select name="h2">${hourOpts(S.cfg.open + 1, S.cfg.close, ed && isPartial(ed) ? ed.h2 : S.cfg.close)}</select></label></div>
+      <p class="hint" id="hol-hrs-h"${ed && isPartial(ed) ? '' : ' hidden'}>Fuera de esas horas el centro atiende normal. Ej.: el 31 de diciembre, cierra desde las 13:00 hasta el cierre.</p>
       <label class="chk-line" style="margin-bottom:8px"><input type="checkbox" name="yearly" ${ed && ed.src === 'anual' ? 'checked' : ''}><span>Se repite todos los años (misma fecha)</span></label>
       <div class="actions"><button class="btn" type="submit">${ed ? 'Guardar cambios' : 'Agregar'}</button>${ed ? '<button class="btn ghost" type="button" id="hol-cancel">Cancelar edición</button>' : ''}</div>
     </form>
-    <div style="margin-top:10px">${list.length ? list.map(h => `<div class="person${h.src === 'off' ? ' dim' : ''}"><div><h3 style="font-size:15px">${esc(labelDate(h.date))}<span class="badge ${h.type === 'nolab' ? 'med' : h.type === 'nacional' ? 'sec' : ''}">${esc(HOL_TYPES[h.type] || 'Feriado')}</span><span class="badge">${esc(SRC_TXT[h.src])}</span>${h.closed === false && h.src !== 'off' ? '<span class="badge">Atiende igual</span>' : ''}</h3><p>${esc(h.name)}</p></div>
+    <div style="margin-top:10px">${list.length ? list.map(h => `<div class="person${h.src === 'off' ? ' dim' : ''}"><div><h3 style="font-size:15px">${esc(labelDate(h.date))}<span class="badge ${h.type === 'nolab' ? 'med' : h.type === 'nacional' ? 'sec' : ''}">${esc(HOL_TYPES[h.type] || 'Feriado')}</span><span class="badge">${esc(SRC_TXT[h.src])}</span>${h.closed === false && h.src !== 'off' ? '<span class="badge">Atiende igual</span>' : ''}${isPartial(h) && h.src !== 'off' ? `<span class="badge med">Cierra ${esc(partialTxt(h))}</span>` : ''}</h3><p>${esc(h.name)}</p></div>
       <div class="rowbtns">${h.src === 'off' ? `<button class="btn ghost small" data-holres="${esc(h.date)}" type="button">Restaurar</button>` : `<button class="btn ghost small" data-holed="${esc(h.date)}" data-src="${h.src}" type="button">Editar</button><button class="btn ghost small" data-holrm="${esc(h.date)}" data-src="${h.src}" type="button">${h.src === 'auto' ? 'Desactivar' : 'Quitar'}</button>`}</div></div>`).join('') : '<p class="hint">No hay fechas en este año.</p>'}</div>`;
   $('#hy-prev').onclick = () => { S.hy = y - 1; renderHolidays(); };
   $('#hy-next').onclick = () => { S.hy = y + 1; renderHolidays(); };
@@ -3435,10 +3443,12 @@ function renderHolidays() {
   $('#hol-auto').onchange = async e => { try { await saveCfgPatch({ holAuto: e.target.checked }); renderHolidays(); toast(e.target.checked ? 'Feriados nacionales automáticos activados' : 'Feriados automáticos desactivados'); await reviewConflicts(upcomingClosed()); } catch (er) { toast('No se pudo guardar.'); } };
   $('#hol-nolab').onchange = async e => { try { await saveCfgPatch({ nolabClose: e.target.value === '1' }); renderHolidays(); toast('Guardado'); await reviewConflicts(upcomingClosed()); } catch (er) { toast('No se pudo guardar.'); } };
   const hc = $('#hol-cancel'); if (hc) hc.onclick = () => { S.holEdit = null; renderHolidays(); };
+  $('#holf').mode.onchange = e => { const on = e.target.value === 'part'; $('#hol-hrs').hidden = !on; $('#hol-hrs-h').hidden = !on; };
   $('#holf').onsubmit = async e => {
     e.preventDefault(); const f = e.target; const date = f.date.value; if (!date) return;
     const holidays = Object.assign({}, c.holidays || {}), yearly = Object.assign({}, c.holYearly || {});
-    const entry = { name: f.name.value.trim(), type: f.type.value, closed: f.closed.checked };
+    const mode = f.mode.value; const entry = { name: f.name.value.trim(), type: f.type.value, closed: mode !== 'open' };
+    if (mode === 'part') { const h1 = +f.h1.value, h2 = +f.h2.value; if (h2 <= h1) return toast('La hora "hasta" debe ser posterior a "desde".'); entry.h1 = h1; entry.h2 = h2; }
     if (ed) { if (ed.src === 'anual') delete yearly[ed.md]; else if (ed.src === 'manual') delete holidays[ed.date]; else if (ed.src === 'auto' && ed.date !== date) holidays[ed.date] = { removed: true }; }
     if (f.yearly.checked) yearly[date.slice(5)] = Object.assign({}, entry, { from: +date.slice(0, 4) }); else holidays[date] = entry;
     try { S.hy = +date.slice(0, 4); await done({ holidays, holYearly: yearly }); toast(ed ? 'Cambios guardados' : 'Fecha guardada'); await reviewConflicts([date]); } catch (er) {}
@@ -3503,12 +3513,12 @@ function renderCxBar(doc) {
 }
 async function reviewConflicts(dates) {
   const today = fmt(nowBA()); const limit = fmt(addDays(nowBA(), 150));
-  const ds = dates.filter(d => d >= today && d <= limit && isClosed(d)).sort(); if (!ds.length) return;
+  const ds = dates.filter(d => d >= today && d <= limit && closesSome(d)).sort(); if (!ds.length) return;
   const pros = Object.entries(S.users).filter(([, u]) => isPro(u)).map(e => e[0]); let n = 0;
-  try { for (const id of pros) { const by = await fetchEntries(id, ds[0], ds[ds.length - 1]); ds.forEach(d => (by[d] || []).forEach(p => { if ((p.status || 'prog') === 'prog') n++; })); } } catch (e) { return; }
+  try { for (const id of pros) { const by = await fetchEntries(id, ds[0], ds[ds.length - 1]); ds.forEach(d => (by[d] || []).forEach(p => { if ((p.status || 'prog') === 'prog' && closedAt(d, p.h)) n++; })); } } catch (e) { return; }
   if (!n) return;
-  if (!(await confirmBox(`Hay ${n} ${n === 1 ? 'sesión agendada' : 'sesiones agendadas'} en días que ahora figuran cerrados. ¿Las marco como canceladas para reagendarlas?`, 'Cancelar sesiones'))) return;
-  try { let c = 0; for (const d of ds) { const r = await cancelAgenda({ proIds: pros, from: d, to: d, h1: 0, h2: 24, reason: 'Feriado: ' + holidayOf(d).name, noBlock: true }); c += r.n; } toast(`${c} sesiones marcadas como canceladas`); await offerAutoReschedule(pros, c); }
+  if (!(await confirmBox(`Hay ${n} ${n === 1 ? 'sesión agendada' : 'sesiones agendadas'} en días u horarios que ahora figuran cerrados. ¿Las marco como canceladas para reagendarlas?`, 'Cancelar sesiones'))) return;
+  try { let c = 0; for (const d of ds) { const ho = holidayOf(d), pa = isPartial(ho); const r = await cancelAgenda({ proIds: pros, from: d, to: d, h1: pa ? ho.h1 : 0, h2: pa ? ho.h2 : 24, reason: (ho.type === 'cierre' ? 'Cierre del centro: ' : 'Feriado: ') + ho.name + (pa ? ' (' + partialTxt(ho) + ')' : ''), noBlock: true }); c += r.n; } toast(`${c} sesiones marcadas como canceladas`); await offerAutoReschedule(pros, c); }
   catch (e) { toast('No se pudieron cancelar todas las sesiones.'); }
 }
 function openCancelModal() {
@@ -3599,7 +3609,7 @@ async function autoReschedule(proId, only) {
       while (cursor <= 300 && !placed) {
         const dt = addDays(start, cursor); cursor++;
         const d = dt.getDay(); const slot = pat[d]; if (!slot) continue;
-        const date = fmt(dt); if (isClosed(date)) continue;
+        const date = fmt(dt); if (closedAt(date, slot.h)) continue;
         const wk = mondayKey(date); const doc = await getDoc(wk);
         if (blockAt(doc, date, slot.h) || !works(pro, d, slot.h)) continue;
         const key = slotKey(date, slot.h, med ? slot.m : null); const arr = doc.slots[key] || [];
@@ -3647,7 +3657,7 @@ function viewHome() {
   const rem = isPro(me) || isSec();
   $('#view').innerHTML = `<section class="home">
     <div class="hello"><div><h2>${sal}, ${esc(firstName(me))}</h2><p>${esc(DAYS[now.getDay()])} ${now.getDate()} de ${esc(MONTHS[now.getMonth()])}</p></div>${avatarHTML(me, 52)}</div>
-    ${hol ? `<div class="rbar cxb"><span><b>${esc(HOL_TYPES[hol.type] || 'Feriado')}</b>: ${esc(hol.name)}. ${isClosed(todayStr()) ? 'El centro está cerrado hoy.' : 'El centro atiende igual.'}</span></div>` : ''}
+    ${hol ? `<div class="rbar cxb"><span><b>${esc(HOL_TYPES[hol.type] || 'Feriado')}</b>: ${esc(hol.name)}. ${isClosed(todayStr()) ? 'El centro está cerrado hoy.' : isPartial(hol) ? 'Hoy el centro cierra ' + esc(partialTxt(hol)) + '.' : 'El centro atiende igual.'}</span></div>` : ''}
     <section class="panel" id="newsbox" style="margin-bottom:14px"></section>
     ${rem ? '<div id="remsbox"></div>' : ''}</section>`;
   renderNews();
